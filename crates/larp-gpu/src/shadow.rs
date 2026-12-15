@@ -3205,15 +3205,43 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        if !self.owned && self.skip_taken && crate::regions::touches_taken(from, to - from) {
-            let taken = crate::regions::taken_in(from, to);
+        if !self.owned && self.skip_taken && !taken_guard() && crate::regions::touches_taken(from, to - from) {
+            // `LARP_TAKEN_GUARD=0`: as before #6706, cut around the taken buffers without holding them off.
             let mut copied = 0;
-            for (lo, hi) in outside(from, to, taken) {
+            for (lo, hi) in outside(from, to, crate::regions::taken_in(from, to)) {
                 #[cfg(feature = "diagnostics")]
                 crate::regions::read(lo, hi);
                 // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
                 let at = unsafe { self.data.add(lo - start) };
                 crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+                self.card_changed(lo - start, hi - start);
+                copied += hi - lo;
+            }
+            return copied;
+        }
+        if !self.owned && self.skip_taken && taken_guard() {
+            // (upstream #6706) The copy is made under a guard that holds off a take of a buffer there until it is
+            // done, so it never reads bytes the GPU owns, even one taken while it runs. The common case, nothing
+            // taken there, is one guard; else the range is cut around a snapshot of the taken buffers and each
+            // part is guarded again (one taken meanwhile is passed over; one let go is copied at the next copy).
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read(from, to);
+            let copy_part = |lo: usize, hi: usize| {
+                // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
+                let at = unsafe { self.data.add(lo - start) };
+                crate::host::copy_mapped_unowned(at, lo as *const u8, hi - lo);
+            };
+            if let Some(guard) = crate::regions::guard_not_taken(from, to - from) {
+                copy_part(from, to);
+                drop(guard);
+                self.card_changed(from - start, to - start);
+                return to - from;
+            }
+            let mut copied = 0;
+            for (lo, hi) in outside(from, to, crate::regions::taken_in(from, to)) {
+                let Some(guard) = crate::regions::guard_not_taken(lo, hi - lo) else { continue };
+                copy_part(lo, hi);
+                drop(guard);
                 self.card_changed(lo - start, hi - start);
                 copied += hi - lo;
             }
@@ -5168,7 +5196,9 @@ fn make_window(address: u64, end: u64, unsized_ask: bool, start: u64, len: u64, 
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
-    shadow.skip_taken = !over_taken;
+    // Never a window whose copies read bytes the GPU owns (upstream #6706): its copies skip taken buffers, whose
+    // bytes an ask gets from the buffer's own copy (`lookup`).
+    shadow.skip_taken = taken_guard() || !over_taken;
     shadow.mapped = is_mapped;
     Some(Arc::new(shadow))
 }
@@ -5492,4 +5522,22 @@ mod snapshot_pool_tests {
         assert!(POOL.lock().unwrap().is_empty());
         assert_eq!(trim_snapshot_pool(), 0);
     }
+}
+
+/// `LARP_TAKEN_GUARD` (on by default; `0` turns it off): copies of title memory by a loose window hold off a take of
+/// a GPU-owned buffer there while they read, and no window's copies read a taken buffer's bytes (upstream #6706).
+/// Off: as before, a window over a taken buffer the ask meets copies its bytes too, and a copy is cut around a
+/// snapshot of the taken buffers without holding them off.
+fn taken_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TAKEN_GUARD").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+}
+
+/// Whether `buffer` is the copy of a title buffer that holds `address`. Makes none. (Upstream #6070.)
+pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .any(|(_, e)| e.end > address && e.shadow.as_ref().is_some_and(|s| s.buffer == *buffer))
 }

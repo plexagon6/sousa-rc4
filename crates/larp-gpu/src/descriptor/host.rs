@@ -2047,6 +2047,65 @@ impl HostHeap {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
+    /// The title slots that have to let go of a resource placed in one of `heaps`, those of replaced layouts of the
+    /// alias pool (`crate::poolheap`, upstream #6070; [`HostHeap::lets_go`]). Reads every slot: for a pass made after
+    /// the title replaced its alias pool.
+    pub(crate) fn slots_placed_in(&self, heaps: &[usize], handle: impl Fn(u32) -> u64) -> Vec<u32> {
+        if self.sampler {
+            return Vec::new();
+        }
+        // Many slots show the same few resources: each is asked about once. (An address another resource has by
+        // the time it is met again gives a wrong answer, which the next look, or the making, sets right.)
+        let mut asked: std::collections::HashMap<usize, bool> = Default::default();
+        let mut slots = Vec::new();
+        for index in 0..self.count {
+            let placed = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| {
+                *asked
+                    .entry(windows::core::Interface::as_raw(kept) as usize)
+                    .or_insert_with(|| crate::poolheap::heap_of(kept).is_some_and(|heap| heaps.contains(&heap)))
+            });
+            if !placed {
+                continue;
+            }
+            let _stripe = self.made_locks[self.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let [tag, i, generation] = super::read_record::<3>(handle(index));
+            let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+            if self.lets_go(index, made == u64::from(generation) << 32 | u64::from(i), view.as_ref(), heaps).is_some() {
+                slots.push(index);
+            }
+        }
+        slots
+    }
+
+    /// Makes title slot `index` again from its record at `handle`, if it still has to let go of a resource placed in
+    /// one of `heaps` ([`HostHeap::lets_go`]): which heap's it let go of. No submission in flight may read the slot.
+    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
+        let shown = || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = shown()?;
+        let heap = crate::poolheap::heap_of(&before)?;
+        let which = heaps.iter().position(|&h| h == heap)?;
+        PLACED_PASS.with(|p| *p.borrow_mut() = Some(heaps.to_vec()));
+        let _ = self.make_from(index, handle, By::Drain, true);
+        PLACED_PASS.with(|p| *p.borrow_mut() = None);
+        (shown().as_ref() != Some(&before)).then_some(which)
+    }
+
+    /// Whether title slot `index`, whose record names `view` (none: no view, or one that has ended), has to let go
+    /// of the resource it shows: one placed in one of `heaps` that the record no longer names. Which heap it is.
+    /// `unchanged`: the slot was made from this very record. Called under the slot's stripe; of the title's objects
+    /// only those are looked at that cannot end meanwhile.
+    fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
+        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let heap = crate::poolheap::heap_of(&kept)?;
+        let which = heaps.iter().position(|&h| h == heap)?;
+        let stays = unchanged
+            && view.is_some_and(|view| {
+                still_shows(view, |address| crate::shadow::copies(address, &kept), |address| crate::resource::written_is(address, &kept))
+            });
+        (!stays).then_some(which)
+    }
+
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         self.make_from_marking(index, handle, by, again, true)
     }
@@ -2123,7 +2182,17 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // The pass after the title replaced its alias pool (upstream #6070, [`HostHeap::remake_placed_in`]): only a
+        // slot that still has to let go of a resource placed in one of those heaps is made, asked here under the
+        // slot's stripe (the title's write or a draw may have made it again since it was found); and of a record that
+        // names a texture of the title's no view is made (the title may release it on another thread meanwhile,
+        // which a draw that reads the slot rules out and this pass does not): the slot is made null and left, as one
+        // not made yet, for what reads it next.
+        if let Some(heaps) = PLACED_PASS.with(|p| p.borrow().clone()) {
+            self.lets_go(index, prev_made == key, view.as_ref(), &heaps)?;
+            view = view.filter(|view| !names_title_texture(view));
+        }
         // A buffer view slot the title freed keeps what it shows, and its
         // stride, until the title's pool has it back, for the lists that may
         // pick it by an index from before the free
@@ -2664,6 +2733,39 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
+thread_local! {
+    /// During [`HostHeap::remake_placed_in`] on this thread: the heaps of replaced alias pool layouts its making lets
+    /// slots go of (upstream #6070).
+    static PLACED_PASS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a slot made from a record that names `view`, and has not changed since, shows what `view` names now. A
+/// view of an object does until the title releases the object, which ends the view. One of an address never ends,
+/// whatever comes to lie there: `copied` and `written` tell whether the resource the slot shows is still the host
+/// copy of a title buffer at an address, and of the texture the host writes there. (Upstream #6070.)
+fn still_shows(view: &View, copied: impl FnOnce(u64) -> bool, written: impl FnOnce(u64) -> bool) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(..) | View::Unordered(..) => true,
+        &View::Constant(address, _) => copied(address),
+        View::Placed(_, resource, _) if resource[0] == BUFFER => buffer_range(view).is_some_and(|(address, _)| copied(address)),
+        View::Placed(_, _, desc) => written(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+        View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
+/// Whether the making of a slot from `view` looks at an object of the title's: a view of an object, or of a texture
+/// placed in memory, which is made as a view of the title texture that lies there. Such a making is safe only where
+/// the title cannot release the object meanwhile. (Upstream #6070.)
+fn names_title_texture(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(..) | View::Unordered(..) => true,
+        View::Placed(_, resource, _) => resource[0] != BUFFER,
+        View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (

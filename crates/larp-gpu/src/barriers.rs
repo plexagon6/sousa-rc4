@@ -887,6 +887,10 @@ pub(crate) struct Read {
     refused: u32,
     /// Places in `textures` of entries [`zeroes`] picked to clear to zero.
     zeroed: Vec<usize>,
+    /// With `LARP_ALIAS_ZEROS`: places in `textures` of entries whose pooled texture shaders write and that is no
+    /// render target ([`Taken::Copied`]): recorded as the title states them, zeros copied in behind
+    /// ([`copied_batch`]).
+    copied: Vec<usize>,
     /// Whether the call is on a direct list (the only kind a target can be cleared on).
     direct: bool,
     /// Single-entry cache of the last resolved texture in this call so
@@ -919,6 +923,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.twins.clear();
     read.refused = 0;
     read.zeroed.clear();
+    read.copied.clear();
     read.last_tex = None;
     #[cfg(feature = "diagnostics")]
     {
@@ -1142,8 +1147,27 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
-        if self.direct && zeroes(r, &self.copies[at].texture) {
-            self.zeroed.push(self.textures.len());
+        if self.direct {
+            if alias_zeros() {
+                // (Only an entry out of the undefined layout takes a texture into use: the others cost no query.)
+                if r.layout[0] == LAYOUT_UNDEFINED
+                    && r.layout[1] != LAYOUT_UNDEFINED
+                    && crate::poolheap::pooled(&self.copies[at].texture)
+                {
+                    // SAFETY: a plain query on a live resource.
+                    let desc = unsafe { self.copies[at].texture.GetDesc() };
+                    if let Some(taken) = taken(r.layout, r.flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) {
+                        note_taken(taken);
+                        match taken {
+                            Taken::Cleared => self.zeroed.push(self.textures.len()),
+                            Taken::Copied => self.copied.push(self.textures.len()),
+                            _ => {}
+                        }
+                    }
+                }
+            } else if zeroes(r, &self.copies[at].texture) {
+                self.zeroed.push(self.textures.len());
+            }
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -1448,6 +1472,41 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// GPU work that writes a buffer: shaders (unordered access), unordered-access
+/// clears and copies.
+const BUFFER_WRITERS: (u32, u32) = (SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST);
+
+/// Before a copy on the card reads a buffer the list's GPU work may just have
+/// written ([`HostList::card_constants_at`]): those writes made visible to the
+/// copy. A legacy unordered-access barrier only orders unordered access
+/// against unordered access, so the copy could read values still in the
+/// writers' caches (VODKA 0.7.4 saw the rain particle counters of
+/// `CS_UpdateDecals` read as zeros: no falling rain).
+pub(crate) const CARD_COPY_SOURCE: Global =
+    Global { sync: [BUFFER_WRITERS.0, SYNC_COPY], access: [BUFFER_WRITERS.1, ACCESS_COPY_SOURCE] };
+
+/// After that copy: later writes to the source wait for the copy's reads.
+pub(crate) const CARD_COPY_SOURCE_DONE: Global =
+    Global { sync: [SYNC_COPY, BUFFER_WRITERS.0], access: [ACCESS_COPY_SOURCE, BUFFER_WRITERS.1] };
+
+/// `LARP_CARD_COPY_SYNC` (default on; `0`/`off` = the legacy unordered-access
+/// barrier as before): [`CARD_COPY_SOURCE`] and [`CARD_COPY_SOURCE_DONE`]
+/// around copies on the card. From VODKA 0.7.4 (17b0a519, 7e112941). Read once.
+pub(crate) fn card_copy_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_CARD_COPY_SYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "card copies: sources synchronized with enhanced barriers (LARP_CARD_COPY_SYNC)");
+        on
+    })
+}
+
+/// Records `global` alone on `list` (made legal for a compute list).
+pub(crate) fn global(list: &HostList, global: Global) {
+    record(&list.list7, &[global], &[]);
+}
+
 /// Sync bits legal on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
 /// Note: `SYNC_ALL_SHADING` is DIRECT-only in D3D12 Enhanced Barriers and must
 /// be mapped to `SYNC_COMPUTE_SHADING` on compute lists.
@@ -1646,7 +1705,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.zeroed.is_empty() {
+            if read.zeroed.is_empty() && read.copied.is_empty() {
                 record(&list.list7, &read.kept, &read.textures);
             } else {
                 zero_textures(list, read);
@@ -1769,10 +1828,15 @@ fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
         && b[2] < a[2].saturating_add(a[3].max(1))
 }
 
-fn zero_textures(list: &HostList, read: &Read) {
+fn zero_textures(list: &HostList, read: &mut Read) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static CLEARED: AtomicU64 = AtomicU64::new(0);
     static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    if alias_zeros() {
+        for i in read.zeroed.clone().into_iter().chain(read.copied.clone()) {
+            wait_for_the_memory(&mut read.textures[i]);
+        }
+    }
     let needed = cleared_slots(&read.textures, &read.zeroed);
     let (first, then, cleared) = match zero_plan(&read.textures, &read.zeroed, needed, reserve_views) {
         Some(batches) => batches,
@@ -1792,6 +1856,22 @@ fn zero_textures(list: &HostList, read: &Read) {
         let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
         clear_range(&list.list7, texture, t.sub);
     }
+    let mut then = then;
+    // (Behind the title's batch and the clears, whose textures are others.)
+    if !read.copied.is_empty()
+        && let Some(zeros) = zero_texels()
+    {
+        let (there, back) = copied_batch(&read.textures, &read.copied);
+        if !there.is_empty() {
+            record(&list.list7, &[], &there);
+            for t in &there {
+                // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+                let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+                copy_zeros(&list.list7, texture, t.sub, zeros);
+            }
+            then.extend(back);
+        }
+    }
     if !then.is_empty() {
         record(&list.list7, &[], &then);
     }
@@ -1800,6 +1880,265 @@ fn zero_textures(list: &HostList, read: &Read) {
             "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
              discard leaves it (said once)"
         );
+    }
+}
+
+/// `LARP_ALIAS_ZEROS=1` (off by default; from upstream #6271): every pooled texture the title takes out of the
+/// undefined layout with discard for its shaders to read, or to read and write, is given zeros ([`taken`]): a
+/// typed render target by a clear (as without it, but also into an unordered-access layout), a texture shaders
+/// write that is no render target by copies from a buffer of zeros. Off: only render targets discarded into a
+/// layout shaders only read are cleared ([`zeroes`], upstream #6026).
+pub(crate) fn alias_zeros() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ALIAS_ZEROS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("alias pool: pooled textures discarded for shaders are given zeros (LARP_ALIAS_ZEROS=1)");
+        }
+        on
+    })
+}
+
+/// Whether a pooled texture of resource `flags`, `format` and `samples` can be given its zeros by a clear once the
+/// render target flag is added (upstream #6604): unordered access and no render target or depth flag, one sample,
+/// not typeless, and a format `renders` can draw to.
+fn clearable_with(flags: u32, format: u32, samples: u32, renders: impl Fn(u32) -> bool) -> bool {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    flags & UNORDERED != 0 && flags & (TARGET | DEPTH) == 0 && samples == 1 && !typeless(format) && renders(format)
+}
+
+/// [`clearable_with`] by what the host's device says it renders to.
+pub(crate) fn clearable(flags: u32, format: u32, samples: u32) -> bool {
+    clearable_with(flags, format, samples, renders_to)
+}
+
+/// Whether the host can render to `format` (asked once per format, kept).
+fn renders_to(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+    };
+    const YES: u8 = 1;
+    const NO: u8 = 2;
+    static ANSWERS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let Some(answer) = ANSWERS.get(format as usize) else { return false };
+    match answer.load(Relaxed) {
+        YES => return true,
+        NO => return false,
+        _ => {}
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: a plain query of the device with a structure of the size given.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+    };
+    let renders = asked.is_ok() && support.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0;
+    answer.store(if renders { YES } else { NO }, Relaxed);
+    renders
+}
+
+/// What becomes of a texture in the alias pool's heap (`crate::poolheap::pooled`) at a title entry that takes it
+/// into use out of the undefined layout ([`taken`]; upstream #6271).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Taken {
+    /// Given zeros, by a clear of it as a render target.
+    Cleared,
+    /// Given zeros, by a copy: one that shaders write and that is no render target.
+    Copied,
+    // Left as it is, holding what shares its memory, and counted ([`note_taken`]).
+    /// Discarded into a layout only draws, clears, copies or resolves write it in.
+    Written,
+    /// With no discard flag.
+    Kept,
+    /// Of several samples.
+    Samples,
+    /// A depth texture, a render target of a typeless format, or one neither draws nor shaders write.
+    Other,
+}
+
+/// What becomes of a pooled texture of resource flags `made`, `format` and `samples` at a title entry of `layout`
+/// (before and after) and `flags`; `None` where the entry does not take it into use.
+///
+/// The title discards textures straight into a layout its shaders read, or read and write, then reads texels it
+/// has not written (its water reads a target a compute shader wrote part of): the console's discard of a
+/// compressed target leaves its metadata saying cleared, and the reads give zero. The host's discard leaves the
+/// memory as it is, here other pool members' last writes (the water's green and red fringes, #5320).
+fn taken(
+    layout: [u32; 2],
+    flags: u32,
+    made: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    format: u32,
+    samples: u32,
+) -> Option<Taken> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
+        return None;
+    }
+    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS);
+    let target = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    Some(if flags & 1 == 0 {
+        Taken::Kept
+    } else if written_layout(layout[1]) && !unordered {
+        Taken::Written
+    } else if samples > 1 {
+        Taken::Samples
+    } else if target && !typeless(format) {
+        Taken::Cleared
+    } else if !target && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        Taken::Copied
+    } else {
+        Taken::Other
+    })
+}
+
+/// Counts what became of pooled textures taken into use and says the counts once, some way into play; after
+/// that nothing is counted (a load, no shared write).
+fn note_taken(taken: Taken) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const SAID_AT: u64 = 1 << 17;
+    static SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    if ALL.load(Relaxed) >= SAID_AT {
+        return;
+    }
+    SEEN[taken as usize].fetch_add(1, Relaxed);
+    if ALL.fetch_add(1, Relaxed) + 1 == SAID_AT {
+        let n = |taken: Taken| SEEN[taken as usize].load(Relaxed);
+        tracing::info!(
+            "alias pool: of the first {SAID_AT} times the title took a texture that shares memory into use, {} were given \
+             zeros by a clear and {} by a copy; left holding what shares their memory: {} discarded to be drawn, cleared or \
+             copied into, {} with no discard, {} of several samples, {} depth textures, typeless targets and others (said once)",
+            n(Taken::Cleared),
+            n(Taken::Copied),
+            n(Taken::Written),
+            n(Taken::Kept),
+            n(Taken::Samples),
+            n(Taken::Other),
+        );
+    }
+}
+
+/// The last entry of the call naming entry `i`'s resource and range, whose layout the title's chain ends in;
+/// `None` (no zeros) where another entry's range overlaps it without being equal, or the chain ends in the
+/// undefined layout (the call let the texture go, and zeros behind it would land in whatever took its memory).
+fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
+    let t = textures[i];
+    let of = |e: &Texture| e.resource == t.resource;
+    if textures.iter().any(|e| of(e) && e.sub != t.sub && ranges_overlap(t.sub, e.sub)) {
+        return None;
+    }
+    let last = textures.iter().rposition(|e| of(e) && e.sub == t.sub)?;
+    (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
+}
+
+/// The barriers around the copies of zeros into the entries `copied`, recorded behind the title's own batch: out
+/// of the layout that batch leaves each texture in ([`chain_end`]) to COPY_DEST and back, one pair per resource and
+/// range. The title's entry stands, so its discard has made the metadata valid before copies that each write a
+/// part of the texture. The first waits for everything: the memory's last user may be any pool member.
+fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
+    let (mut there, mut back) = (Vec::<Texture>::new(), Vec::new());
+    for &i in copied {
+        let Some(last) = chain_end(textures, i) else { continue };
+        let t = textures[last];
+        if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
+            continue;
+        }
+        there.push(Texture {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [t.access[1], ACCESS_COPY_DEST],
+            layout: [t.layout[1], LAYOUT_COPY_DEST],
+            flags: 0,
+            ..t
+        });
+        back.push(Texture {
+            sync: [SYNC_COPY, t.sync[1]],
+            access: [ACCESS_COPY_DEST, t.access[1]],
+            layout: [LAYOUT_COPY_DEST, t.layout[1]],
+            flags: 0,
+            ..t
+        });
+    }
+    (there, back)
+}
+
+/// A picked entry that waits for nothing waits for everything ahead of it: the zeros are a write the title does not
+/// know of, and must not run before the member that had the memory is done with it.
+fn wait_for_the_memory(entry: &mut Texture) {
+    if entry.sync[0] == SYNC_NONE {
+        entry.sync[0] = SYNC_ALL;
+    }
+}
+
+/// The bytes of [`zero_texels`].
+const ZERO_TEXELS: u64 = 8 << 20;
+
+/// [`ZERO_TEXELS`] bytes of zeros in the card's memory, the source of [`copy_zeros`]: a committed buffer as the
+/// system made it (zeroed), which nothing writes. Made at the first call, for the run.
+fn zero_texels() -> Option<&'static ID3D12Resource> {
+    static ZEROS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let zeros = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
+            crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
+            Some(zeros)
+        })
+        .as_ref()
+}
+
+/// The boxes `[y, z, height, depth]` in which a subresource of `height` rows of `pitch` bytes and `depth` slices is
+/// filled from [`ZERO_TEXELS`] bytes: whole slices, as many as it holds, or rows of one slice.
+fn zero_boxes(height: u32, depth: u32, pitch: u32) -> impl Iterator<Item = [u32; 4]> {
+    let slice = u64::from(height) * u64::from(pitch);
+    let (rows, slices) = if slice <= ZERO_TEXELS {
+        (height, (ZERO_TEXELS / slice.max(1)).max(1))
+    } else {
+        (((ZERO_TEXELS / u64::from(pitch.max(1))) as u32).max(1), 1)
+    };
+    (0..depth).step_by(slices as usize).flat_map(move |z| {
+        (0..height).step_by(rows as usize).map(move |y| [y, z, rows.min(height - y), depth.min(z.saturating_add(slices as u32)) - z])
+    })
+}
+
+/// Copies zeros from `zeros` ([`zero_texels`]) into subresource range `sub` of colour texture `texture`, in COPY_DEST.
+fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], zeros: &ID3D12Resource) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    for index in slice_range.flat_map(|slice| mip_range.clone().map(move |mip| mip + slice * mips)) {
+        let mut whole = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: a plain query of the device for one subresource.
+        unsafe { host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut whole), None, None, None) };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        };
+        for [y, z, height, depth] in zero_boxes(whole.Footprint.Height, whole.Footprint.Depth, whole.Footprint.RowPitch) {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(zeros) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: height, Depth: depth, ..whole.Footprint },
+                    },
+                },
+            };
+            // SAFETY: an open list, a live texture the list holds (`HostList::stated`) and a buffer never let go.
+            unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
+        }
     }
 }
 
@@ -2642,6 +2981,26 @@ mod tests {
 
 #[cfg(test)]
 mod scoped_copy_tests {
+    #[test]
+    fn card_copy_sources_wait_for_buffer_writers_and_never_drain_everything() {
+        use super::*;
+        for g in [CARD_COPY_SOURCE, CARD_COPY_SOURCE_DONE] {
+            assert_eq!(g.sync[0] & SYNC_ALL, 0);
+            assert_eq!(g.sync[1] & SYNC_ALL, 0);
+            assert!(g.access[0] != ACCESS_COMMON && g.access[1] != ACCESS_COMMON);
+        }
+        assert_eq!(CARD_COPY_SOURCE.sync[1], SYNC_COPY);
+        assert_eq!(CARD_COPY_SOURCE.access[1], ACCESS_COPY_SOURCE);
+        assert_ne!(CARD_COPY_SOURCE.access[0] & ACCESS_UNORDERED_ACCESS, 0);
+        assert_ne!(CARD_COPY_SOURCE.sync[0] & SYNC_CLEAR_UAV, 0);
+        assert_eq!(CARD_COPY_SOURCE_DONE.sync, [CARD_COPY_SOURCE.sync[1], CARD_COPY_SOURCE.sync[0]]);
+        assert_eq!(CARD_COPY_SOURCE_DONE.access, [CARD_COPY_SOURCE.access[1], CARD_COPY_SOURCE.access[0]]);
+        // On a compute list the shading bit becomes compute shading, the rest kept.
+        let c = sanitize_compute_global(CARD_COPY_SOURCE);
+        assert_ne!(c.sync[0] & SYNC_COMPUTE_SHADING, 0);
+        assert_eq!(c.access, CARD_COPY_SOURCE.access);
+    }
+
     use super::*;
 
     #[test]
@@ -2903,5 +3262,141 @@ mod scoped_copy_tests {
         // But a use after a SyncAfter NONE does.
         assert!(!scope_cut(&mut scope, [(2, false, true)]));
         assert!(scope_cut(&mut scope, [(2, false, false)]));
+    }
+}
+
+#[cfg(test)]
+mod zeros_tests {
+    use super::*;
+
+    const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
+
+    fn tex(resource: usize, sub: [u32; 6], from: u32, to: u32, flags: u32) -> Texture {
+        Texture {
+            sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, 0x8],
+            layout: [from, to],
+            resource: resource as *mut core::ffi::c_void,
+            sub,
+            flags,
+        }
+    }
+
+    /// Which entries give a pooled texture zeros, and how (upstream #6271).
+    #[test]
+    fn a_pooled_texture_discarded_for_shaders_is_given_zeros() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL as DEPTH, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET as TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UNORDERED, D3D12_RESOURCE_FLAG_NONE as NONE,
+        };
+        const R11G11B10: u32 = 26;
+        const RGBA8_TYPELESS: u32 = 27;
+        let u = LAYOUT_UNDEFINED;
+        for to in [
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_DIRECT_GENERIC_READ,
+        ] {
+            let taken = |flags, made, format, samples| taken([u, to], flags, made, format, samples);
+            assert_eq!(taken(1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Cleared), "layout {to}");
+            assert_eq!(taken(1, UNORDERED, R11G11B10, 1), Some(Taken::Copied), "layout {to}");
+            assert_eq!(taken(1, UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Copied), "layout {to}");
+            assert_eq!(taken(1, TARGET | UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Other), "layout {to}");
+            assert_eq!(taken(0, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Kept), "layout {to}");
+            assert_eq!(taken(1, TARGET, R11G11B10, 4), Some(Taken::Samples), "layout {to}");
+            assert_eq!(taken(1, DEPTH, 40, 1), Some(Taken::Other), "layout {to}");
+            assert_eq!(taken(1, NONE, R11G11B10, 1), Some(Taken::Other), "layout {to}");
+        }
+        for to in [LAYOUT_RENDER_TARGET, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COPY_DEST, LAYOUT_RESOLVE_DEST] {
+            assert_eq!(taken([u, to], 1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Written), "layout {to}");
+        }
+        assert_eq!(taken([LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS], 1, TARGET, R11G11B10, 1), None);
+        assert_eq!(taken([LAYOUT_SHADER_RESOURCE, u], 1, TARGET, R11G11B10, 1), None);
+    }
+
+    /// A texture the call lets go again gets no zeros (they would land in what takes its memory next).
+    #[test]
+    fn a_texture_the_call_lets_go_again_is_given_no_zeros() {
+        let one = [0, 1, 0, 1, 0, 1];
+        let textures = [
+            tex(0x1000, one, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, one, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, 0),
+            tex(0x2000, one, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+        ];
+        let (there, back) = copied_batch(&textures, &[0, 2]);
+        assert_eq!(there.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
+        assert_eq!(back.len(), 1);
+    }
+
+    /// The copies' barriers leave from and come back to where the title's chain ends, once for a texture named
+    /// twice, and wait for everything ahead; a range that overlaps another gets none.
+    #[test]
+    fn zeros_are_copied_in_behind_the_titles_batch() {
+        let one = [0, 1, 0, 1, 0, 1];
+        let textures = [
+            tex(0x1000, one, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            tex(0x1000, one, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
+            tex(0x2000, one, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            tex(0x2000, WHOLE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
+            tex(0x1000, one, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
+        ];
+        let (there, back) = copied_batch(&textures, &[0, 2, 4]);
+        assert_eq!((there.len(), back.len()), (1, 1));
+        let (there, back) = (there[0], back[0]);
+        assert_eq!(there.resource as usize, 0x1000);
+        assert_eq!((there.layout, back.layout), ([LAYOUT_GENERIC_READ, LAYOUT_COPY_DEST], [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ]));
+        assert_eq!((there.sync, back.sync), ([SYNC_ALL, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
+        assert_eq!((there.flags, back.flags), (0, 0), "the zeros are not discarded");
+    }
+
+    #[test]
+    fn a_pooled_texture_with_unordered_access_alone_is_made_clearable() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        const DENY_SHADER_RESOURCE: u32 = 8;
+        const R11G11B10: u32 = 26;
+        const RGBA8_TYPELESS: u32 = 27;
+        let any = |_: u32| true;
+        assert!(clearable_with(UNORDERED, R11G11B10, 1, any));
+        assert!(clearable_with(UNORDERED | DENY_SHADER_RESOURCE, R11G11B10, 1, any));
+        assert!(!clearable_with(TARGET | UNORDERED, R11G11B10, 1, any));
+        assert!(!clearable_with(DEPTH | UNORDERED, 40, 1, any));
+        assert!(!clearable_with(0, R11G11B10, 1, any));
+        assert!(!clearable_with(UNORDERED, R11G11B10, 4, any));
+        assert!(!clearable_with(UNORDERED, RGBA8_TYPELESS, 1, any));
+        assert!(!clearable_with(UNORDERED, R11G11B10, 1, |_| false));
+    }
+
+    #[test]
+    fn zeros_wait_for_what_used_the_memory_before() {
+        let mut entry = tex(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1);
+        for (stated, waits) in [(SYNC_NONE, SYNC_ALL), (SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING)] {
+            entry.sync = [stated, SYNC_COMPUTE_SHADING];
+            wait_for_the_memory(&mut entry);
+            assert_eq!(entry.sync, [waits, SYNC_COMPUTE_SHADING]);
+        }
+    }
+
+    /// The boxes cover each row of each slice once, none taking more than the buffer of zeros holds.
+    #[test]
+    fn boxes_of_zeros_cover_a_subresource_once() {
+        for (height, depth, pitch) in [(2160, 1, 30720), (90, 128, 1280), (1025, 1, 8192), (1100, 3, 8192), (1, 1, 256)] {
+            let mut seen = vec![0u8; (height * depth) as usize];
+            for [y, z, rows, slices] in zero_boxes(height, depth, pitch) {
+                assert!(u64::from(rows) * u64::from(slices) * u64::from(pitch) <= ZERO_TEXELS);
+                for z in z..z + slices {
+                    for y in y..y + rows {
+                        seen[(z * height + y) as usize] += 1;
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&n| n == 1), "{height} rows, {depth} slices of {pitch} bytes a row");
+        }
+        assert_eq!(zero_boxes(2160, 1, 30720).count(), 8);
+        assert_eq!(zero_boxes(90, 128, 1280).count(), 2);
     }
 }

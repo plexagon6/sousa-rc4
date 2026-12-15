@@ -855,10 +855,11 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`].
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let logical = std::thread::available_parallelism().map_or(16, std::num::NonZeroUsize::get);
+        return default_workers(most, logical);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -867,6 +868,32 @@ fn asked(most: usize) -> Option<usize> {
             tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
             None
         }
+    }
+}
+
+/// The recording threads when `LARP_SUBRENDER_WORKERS` is unset (from VODKA 0.7.3): half the logical processors,
+/// at least one more than the build's and at most `most`: 6 on 6 cores / 12 threads, 7 on 14, 8 on 16 or more. On a
+/// small CPU 8 recording threads beside the title's job workers oversubscribe its cores; 8 cores keep 8, as
+/// before. Above the build's [`BUILT`] always, so the title's async compute switch is as before.
+fn default_workers(most: usize, logical: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some((logical / 2).clamp(BUILT + 1, most))
+}
+
+#[cfg(test)]
+mod default_workers_tests {
+    use super::{BUILT, default_workers};
+
+    #[test]
+    fn half_the_logical_processors_between_one_more_than_the_build_and_the_most() {
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 32), Some(8));
+        assert_eq!(default_workers(8, 4), Some(BUILT + 1));
+        assert_eq!(default_workers(BUILT, 16), None);
     }
 }
 

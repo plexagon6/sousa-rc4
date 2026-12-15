@@ -265,15 +265,18 @@ mod sampler {
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
     }
-    /// How often the panel is made anew.
-    const REFRESH: Duration = Duration::from_millis(250);
+    /// How often the panel is made anew: twice a second (was four times).
+    /// Its rows are made on the present's thread; its picture is drawn on
+    /// the overlay's own (`overlay::copy`), and the frame-time graph still
+    /// has a bar for every frame.
+    const REFRESH: Duration = Duration::from_millis(500);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
-    /// The samples of the presents' count the presented rate is over (the
-    /// last second's, at [`REFRESH`]).
-    const PRESENT_SAMPLES: usize = 5;
+    /// The samples of the presents' count the presented rate is over (about
+    /// the last second's, at [`REFRESH`]).
+    const PRESENT_SAMPLES: usize = 3;
     /// How long after its count last moved ray tracing or the layer's
     /// upscaler counts as running.
     const LIVE: Duration = Duration::from_secs(1);

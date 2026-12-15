@@ -1012,7 +1012,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        // The piece went while its bytes were read: its reservation goes
+        // back, and a writer waiting for room is woken (upstream #6855).
+        let released = release_room_locked(s, len as u64);
+        drop(g);
+        if released {
+            DRAINED.notify_all();
+        }
         return;
     };
     let (to, offset_in) = to;
@@ -1048,9 +1054,18 @@ fn wait_for_room(len: u64) {
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+    let released = state().as_mut().is_some_and(|s| release_room_locked(s, len));
+    if released {
+        DRAINED.notify_all();
     }
+}
+
+/// [`release_room`] under `STATE`: true if bytes were given back (the
+/// caller wakes [`DRAINED`]'s waiters once the lock is let go).
+fn release_room_locked(s: &mut State, len: u64) -> bool {
+    let had = s.bytes;
+    s.bytes = had.saturating_sub(len);
+    s.bytes != had
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -1066,8 +1081,12 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Only the queued copies taken leave the bound: bytes reserved by
+    // uploads still being prepared outside `STATE` stay counted until they
+    // are queued or given back (upstream #6855).
+    let taken: u64 = copies.iter().map(|c| c.len).sum();
+    let had = taken.min(s.bytes);
+    s.bytes -= had;
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
@@ -1199,6 +1218,10 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    #[cfg(test)]
+    if matches!(reader, Reader::Fill) {
+        test_support::FILL_READS.set(test_support::FILL_READS.get() + 1);
+    }
     readable_piece(at, len, reader).0
 }
 
@@ -1207,6 +1230,7 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
 pub(crate) struct PieceRead {
     base: u64,
     id: u64,
+    reader: Reader,
 }
 
 impl PieceRead {
@@ -1220,6 +1244,10 @@ impl PieceRead {
         if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
             return None;
         }
+        // A shader write declared since lookup makes the card authoritative.
+        if matches!(self.reader, Reader::Constants) && p.written {
+            return None;
+        }
         let result = copy();
         drop(g);
         result
@@ -1227,6 +1255,7 @@ impl PieceRead {
 }
 
 /// Like [`readable`], also recording the piece identity in the same lookup.
+/// Constant views need an unwritten piece covering the entire system read.
 pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
     if !holds(at, len) {
         return (at, None);
@@ -1236,30 +1265,22 @@ pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<
         add(READ_NO_PIECE, 1);
         return (at, None);
     };
+    let offset = at - a;
+    if matches!(reader, Reader::Constants) {
+        if p.written {
+            crate::host::CARD_CONSTANTS[10].fetch_add(1, Relaxed);
+            return (at, None);
+        }
+        if offset.checked_add(len).is_none_or(|end| end > p.used as u64) {
+            return (at, None);
+        }
+    }
+    let Some(from) = (p.system as u64).checked_add(offset) else { return (at, None) };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    (p.system as u64 + (at - a), Some(PieceRead { base: *a, id: p.id }))
-}
-
-/// [`readable`] for a piece no program was declared to write: None for
-/// the address of one that was (its bytes on the card are not the system
-/// copy's).
-pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
-    if !holds(at, len) {
-        return Some(at);
-    }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
-        add(READ_NO_PIECE, 1);
-        return Some(at);
-    };
-    if p.written {
-        return None;
-    }
-    add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    (from, Some(PieceRead { base: *a, id: p.id, reader }))
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -1847,8 +1868,11 @@ pub(crate) mod test_support {
 
     pub(crate) const ADDRESS: u64 = 1 << 46;
     static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        pub(super) static FILL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
-    /// A single piece address with real release indexing, without a GPU upload.
+    /// Piece addresses with real release indexing, without a GPU upload.
     pub(crate) struct PieceRange {
         _lock: std::sync::MutexGuard<'static, ()>,
         #[cfg(feature = "diagnostics")]
@@ -1860,6 +1884,7 @@ pub(crate) mod test_support {
             let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(RANGE[1].load(Relaxed), 0);
             assert!(state().is_none());
+            FILL_READS.set(0);
             RANGE[0].store(ADDRESS, Relaxed);
             RANGE[1].store(UNIT, Relaxed);
             Self {
@@ -1870,12 +1895,32 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn place(&self, bytes: &[u8]) {
+            self.place_at(ADDRESS, bytes);
+        }
+
+        /// Both table and root fills resolve their source on the recording
+        /// thread in HostList::defer_fill, even for ordinary memory.
+        pub(crate) fn fill_reads(&self) -> usize {
+            FILL_READS.get()
+        }
+
+        /// Place another non-overlapping piece for release contention tests.
+        pub(crate) fn place_at(&self, address: u64, bytes: &[u8]) {
             assert!(!bytes.is_empty());
             let len = (bytes.len() as u64).next_multiple_of(UNIT);
-            RANGE[1].store(len, Relaxed);
+            let end = address - ADDRESS + len;
+            if end > RANGE[1].load(Relaxed) {
+                RANGE[1].store(end, Relaxed);
+            }
             let system = bytes.as_ptr() as usize;
             let mut g = state();
             let s = g.get_or_insert_with(State::default);
+            // Mock placements never submit uploads. Reuse the queue's storage
+            // instead of retaining one entry per release for the entire run.
+            const SETTLE_BATCH: usize = 1024;
+            if s.resting.len() >= SETTLE_BATCH {
+                assert!(s.settle().is_empty() && s.resting.is_empty());
+            }
             s.next_id += 1;
             let piece = Piece {
                 id: s.next_id,
@@ -1892,9 +1937,9 @@ pub(crate) mod test_support {
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             };
-            assert!(s.pieces.insert(ADDRESS, piece).is_none());
+            assert!(s.pieces.insert(address, piece).is_none());
             for part in system / REACH..=(system + bytes.len() - 1) / REACH {
-                s.by_system.entry(part).or_default().push(ADDRESS);
+                s.by_system.entry(part).or_default().push(address);
             }
         }
 

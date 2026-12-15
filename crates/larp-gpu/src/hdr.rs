@@ -20,9 +20,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
     IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
+};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::core::Interface;
 
@@ -129,9 +133,14 @@ fn asked_on(value: &str) -> bool {
 mod tests {
     use super::{
         HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white,
-        hdr_wanted, nits_wanted, output_beats,
+        hdr_wanted, nits_wanted, output_beats, output_on, outputs, shown_on,
     };
     use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    };
+    use windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC1;
+    use windows::Win32::Graphics::Gdi::HMONITOR;
 
     #[test]
     fn the_output_in_hdr_mode_is_taken_over_the_first_one_and_the_brightest_of_two() {
@@ -214,6 +223,53 @@ mod tests {
         assert_eq!(env_paper_white(Some("2000")), 500.0);
     }
 
+    fn output(monitor: usize, hdr: bool, max: f32) -> DXGI_OUTPUT_DESC1 {
+        DXGI_OUTPUT_DESC1 {
+            Monitor: HMONITOR(monitor as *mut _),
+            ColorSpace: if hdr {
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            },
+            MaxLuminance: max,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hdr_is_read_from_the_display_the_window_is_on() {
+        let on = |m: usize| HMONITOR(m as *mut _);
+        // An SDR screen first (another card's, or the card's own first
+        // output), the HDR one after it.
+        let both = [output(0x11, false, 300.0), output(0x22, true, 900.0)];
+        let hdr = output_on(&both, on(0x22)).unwrap();
+        assert_eq!((hdr.ColorSpace, hdr.MaxLuminance), (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 900.0));
+        // A window on the SDR one is not told of the other's HDR.
+        let sdr = output_on(&both, on(0x11)).unwrap();
+        assert_eq!((sdr.ColorSpace, sdr.MaxLuminance), (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 300.0));
+        // No output names the monitor: the one in HDR mode. No output: none.
+        assert_eq!(output_on(&both, on(0x33)).unwrap().MaxLuminance, 900.0);
+        assert_eq!(output_on(&[output(0, true, 700.0)], on(0)).unwrap().MaxLuminance, 700.0);
+        assert!(output_on(&[], on(0x11)).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_hosts_outputs_name_the_monitor_shown_on() {
+        let outputs = outputs();
+        let monitor = shown_on();
+        for d in &outputs {
+            eprintln!(
+                "{}: monitor {:?}, colour space {}, {} nits",
+                String::from_utf16_lossy(&d.DeviceName).trim_end_matches('\0'),
+                d.Monitor,
+                d.ColorSpace.0,
+                d.MaxLuminance
+            );
+        }
+        assert_eq!(output_on(&outputs, monitor).map(|d| d.Monitor), Some(monitor));
+    }
+
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
         // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
@@ -270,33 +326,62 @@ fn output_beats(current: Option<(bool, f32)>, hdr: bool, max_luminance: f32) -> 
     }
 }
 
-/// The host output HDR should follow, from SAS: every output of every
-/// adapter is looked at and the one in HDR mode is taken (the brightest, if
-/// more than one). Adapter 0 is the integrated GPU on a Ryzen desktop, so
-/// its first output is often a 400-nit panel, or none, and the dedicated
-/// card's display, the one the game is on, was never read (the game then
-/// said "Windows display is not in HDR mode" and stayed SDR).
-fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+/// The monitor whose HDR the title is told of: the one its window is on, else
+/// (no window yet) the primary one, where the window opens.
+fn shown_on() -> HMONITOR {
+    // SAFETY: plain queries; both always name a monitor with these fallbacks.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-        let mut best: Option<DXGI_OUTPUT_DESC1> = None;
-        let mut adapter_index = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
-            let mut output_index = 0u32;
-            while let Ok(output) = adapter.EnumOutputs(output_index) {
-                if let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) {
-                    let current = best.as_ref().map(|cur| (cur.ColorSpace == pq, cur.MaxLuminance));
-                    if output_beats(current, desc.ColorSpace == pq, desc.MaxLuminance) {
-                        best = Some(desc);
-                    }
-                }
-                output_index += 1;
-            }
-            adapter_index += 1;
+        match crate::host::title_window() {
+            Some(window) => MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
         }
-        best
     }
+}
+
+/// Every output of every adapter, in DXGI's order. A card's first output need
+/// not be the HDR one, and the first card need not have it: with a processor's
+/// own graphics beside the card, either can be adapter 0.
+fn outputs() -> Vec<DXGI_OUTPUT_DESC1> {
+    let mut found = Vec::new();
+    // SAFETY: plain factory, adapter and output queries, each list read until
+    // it ends.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return found };
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                if let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|output| output.GetDesc1()) {
+                    found.push(desc);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The output that shows `monitor`; if none names it (a driver or Wine that
+/// leaves the handle out), the one in HDR mode (the brightest, if several),
+/// so an integrated GPU's panel listed first does not hide the card's display.
+fn output_on(outputs: &[DXGI_OUTPUT_DESC1], monitor: HMONITOR) -> Option<&DXGI_OUTPUT_DESC1> {
+    let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    outputs.iter().find(|d| !monitor.is_invalid() && d.Monitor == monitor).or_else(|| {
+        outputs.iter().fold(None, |best: Option<&DXGI_OUTPUT_DESC1>, d| {
+            let current = best.map(|b| (b.ColorSpace == pq, b.MaxLuminance));
+            if output_beats(current, d.ColorSpace == pq, d.MaxLuminance) { Some(d) } else { best }
+        })
+    })
+}
+
+fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+    let outputs = outputs();
+    let shown = output_on(&outputs, shown_on()).copied();
+    tracing::debug!(
+        outputs = outputs.len(),
+        hdr10 = outputs.iter().filter(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).count(),
+        "HDR: display outputs of all adapters"
+    );
+    shown
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
@@ -323,7 +408,7 @@ pub fn display_info() -> Option<[f32; 3]> {
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
             tracing::warn!(
                 color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR mode; falling back to SDR"
+                "HDR: the display the window is on is not in HDR mode; falling back to SDR"
             );
             return None;
         }

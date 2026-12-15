@@ -415,6 +415,14 @@ fn figures() -> Vec<Figure> {
         "free in the streamed textures' heaps",
         a.streamed_free,
     ));
+    // The texture heaps' compaction (`LARP_COMPACT_TEXTURES`, upstream #5691): since the start.
+    // (On for the whole run or off: the figures keep their places.)
+    if crate::mips::compact_on() {
+        let [moved, moved_bytes, dropped, _] = crate::mips::compacted();
+        out.push(Figure::count("textures moved to fuller heaps", moved));
+        out.push(Figure::bytes("bytes of them", moved_bytes));
+        out.push(Figure::count("kept textures dropped from sparse heaps", dropped));
+    }
     out.push(Figure::bytes(
         "the layer's in the PC's memory",
         a.total(Place::Pc),

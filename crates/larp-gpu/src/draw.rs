@@ -1742,25 +1742,43 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// the list's scratch memory now, and the view reads them there. A piece's
 /// system copy is final while the piece lives (a placed buffer's from its
 /// place to its release; a vertex copy is not filled again after a bind).
-/// None where a program was declared to write it (the card's bytes are not
-/// the system copy's) or with no scratch memory: the copy on the card is
-/// kept.
+/// Keep the copy on the card unless the same unwritten piece supplies
+/// the whole view and the list has scratch memory for it.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
-    let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let (buffer, offset) = copy_piece_constants(address, size, || {
+        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        // SAFETY: the list owns these fresh scratch bytes until reset.
+        let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
+        Some(((buffer, offset), into))
+    })?;
+    Some(Constants::At(buffer.to_owned(), offset))
+}
+
+fn copy_piece_constants<'a, T>(
+    address: u64,
+    size: u32,
+    scratch: impl FnOnce() -> Option<(T, &'a mut [u8])>,
+) -> Option<T> {
+    let (from, piece) = crate::pieces::readable_piece(address, u64::from(size), crate::pieces::Reader::Constants);
+    let piece = piece?;
+    // Scratch allocation can call D3D12. Recheck the owner after it returns.
+    let Some((view, into)) = scratch() else {
         crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    // SAFETY: `size` bytes of the list's scratch memory, which it holds
-    // until its reset.
-    let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
-    if !crate::host::read_title(from as *const u8, into) {
-        return None;
-    }
-    Some(Constants::At(buffer.to_owned(), offset))
+    let from = usize::try_from(from).ok()?;
+    let len = size as usize;
+    let into = into.get_mut(..len)?;
+    // Hold the mapping before STATE, as for rectangle reads. A remap in
+    // progress or a fault leaves the copy to the card.
+    let mapped = crate::watch::title_memory_reading_now(from, len)?;
+    piece.with_source(from, len, || {
+        crate::safecopy::copy_known(from as *const u8, into.as_mut_ptr(), len).then_some(())
+    })?;
+    drop(mapped);
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(from, len);
+    Some(view)
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -1903,21 +1921,42 @@ fn table_constants(
     {
         return Some(at);
     }
-    if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
-        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
+    let len = u64::from(size);
+    let card = if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, len))
+        && let Some(shadow) = memo.find_ref(address, len, Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(shadow, 3)
     {
-        return Some(at);
+        on_card(shadow, 3)
+    } else {
+        None
+    };
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillTable, card, || {
+        if crate::regions::touches_owned(address as usize, size as usize) {
+            crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
+        }
+        let (buffer, offset, _, to) = list.scratch_view(len)?;
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+        Some((Constants::At(buffer.to_owned(), offset), to))
+    })
+}
+
+/// A deferred fill remembers only the system pointer. Never queue one for
+/// a piece, even if the shadow lookup or the copy on the card failed.
+fn constants_or_fill<T>(
+    list: &HostList,
+    address: u64,
+    len: u64,
+    from: crate::host::StepFrom,
+    card: Option<T>,
+    scratch: impl FnOnce() -> Option<(T, *mut u8)>,
+) -> Option<T> {
+    if card.is_some() || crate::pieces::holds(address, len) {
+        return card;
     }
-    if crate::regions::touches_owned(address as usize, size as usize) {
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
-    }
-    let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
-    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-    #[cfg(feature = "diagnostics")]
-    drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    let (view, to) = scratch()?;
+    list.defer_fill(to, address as *const u8, len as usize, from);
+    Some(view)
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -2066,6 +2105,79 @@ const SWEEP_PASSES: usize = 16;
 
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
+/// Slots the heap pass passed over as untouched over a GPU-taken buffer (upstream #3064), since the start.
+static STALE_TAKEN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_HEAP_PASS_SKIP_TAKEN` (on by default; `0` off): [`should_skip_stale_taken_slot`] in the heap pass.
+fn stale_taken_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_HEAP_PASS_SKIP_TAKEN").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// Whether the heap pass passes over a slot (upstream #3064): not written since the last pass, its watched range
+/// `[watch.0, watch.1)` overlaps a GPU-owned (taken) buffer, and no registered buffer covers it. The checks are lazy:
+/// a written slot asks neither, a range that touches nothing taken does not ask the registry.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::should_skip_stale_taken_slot;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn preserves_actively_written_slot_without_checking_taken() {
+        let (mut checked_taken, mut checked_reg) = (false, false);
+        let skip = should_skip_stale_taken_slot(
+            true,
+            (0x1000, 0x2000),
+            || {
+                checked_taken = true;
+                true
+            },
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip && !checked_taken && !checked_reg);
+    }
+
+    #[test]
+    fn preserves_slot_when_registered_buffer_covers_range() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            false,
+            (0x1000, 0x2000),
+            || false,
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip && !checked_reg);
+        assert!(!should_skip_stale_taken_slot(false, (0x2000, 0x2000), || true, || false), "an empty watch");
+    }
+}
+
 struct Picked {
     /// The host copy the slot's view reads and the range `[from, to)` it
     /// reads there; none while its memory has no copy.
@@ -2556,17 +2668,19 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
-    if shadow.owned() {
+    let card = if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(shadow, address, len) {
+        let card = list.card_constants(shadow, address, len);
+        if card.is_some() {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-            return Some(gpu);
+        } else {
+            crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
         }
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
-    }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Some(gpu)
+        card
+    } else {
+        None
+    };
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len))
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -4760,6 +4874,10 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let changed = host.buffer_changes();
+        // The slots the title wrote since the last pass (upstream #3064): only those may make a copy over a
+        // GPU-taken buffer below.
+        let mut written_slots = changed.clone();
+        written_slots.sort_unstable();
         let mut slots = std::mem::take(&mut picks.scratch_slots);
         slots.clear();
         if slots.capacity() < changed.len() {
@@ -4849,6 +4967,29 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            // (Upstream #3064) A slot the title did not write since the last pass, whose watched range now overlaps
+            // a GPU-taken buffer that no registered buffer covers (a newly sized UAV buffer after a renderer reset):
+            // not mirrored, which would make or refresh a loose 4 MiB window over GPU-owned memory. It keeps its
+            // watch, so a change or release names it again, but no copy for the pass to refresh; the title writing
+            // the slot again mirrors it as before.
+            if stale_taken_skip()
+                && let Some(was) = picks.slots.get(&index)
+                && should_skip_stale_taken_slot(
+                    written_slots.binary_search(&index).is_ok(),
+                    was.watch,
+                    || crate::regions::touches_taken(was.watch.0 as usize, (was.watch.1 - was.watch.0) as usize),
+                    || crate::shadow::keep_mirror(was.watch.0, was.watch.1 - was.watch.0),
+                )
+            {
+                if was.copy.is_some()
+                    && let Some(mut kept) = picks.take(index)
+                {
+                    kept.copy = None;
+                    picks.update(index, Some(kept));
+                }
+                STALE_TAKEN_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let view = handle.and_then(|handle| host.mirror_for_heap_pass(index, handle));
             // (Freed and held since the look above: the making left it.)
             if view.is_none() && host.buffer_slot_held(index) {

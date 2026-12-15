@@ -1892,13 +1892,22 @@ fn world_load_admits(p: &Pending) -> bool {
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_reads_commit(marked, cap) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     take_world_load_place(&WORLD_LOAD_MARKED, cap)
+}
+
+/// Whether [`world_load_admits`] reads the commit guard first: at every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached,
+/// where the count stands still and every creation would read it, one at a
+/// time under the guard's lock (upstream #6845: about 2 min of black screen
+/// before the world at a cap of 1024).
+fn world_load_reads_commit(marked: u64, cap: usize) -> bool {
+    under_world_load_cap(marked, cap) && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// Counts one more creation in `marked` if that leaves it within `cap`,
@@ -4142,6 +4151,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_full_world_load_stops_reading_the_commit() {
+        assert!(world_load_reads_commit(0, 1024));
+        assert!(world_load_reads_commit(64, 1024));
+        assert!(!world_load_reads_commit(65, 1024));
+        assert!(!world_load_reads_commit(1024, 1024));
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {

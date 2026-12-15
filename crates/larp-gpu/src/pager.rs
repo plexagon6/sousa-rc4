@@ -706,7 +706,22 @@ mod auto {
     const TICK: std::time::Duration = std::time::Duration::from_secs(2);
 
     pub(super) fn on() -> bool {
-        std::env::var("LARP_STREAM_AUTO").is_ok_and(|v| matches!(v.trim(), "1" | "on"))
+        std::env::var("LARP_STREAM_AUTO").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "room"))
+    }
+
+    /// `LARP_STREAM_AUTO=room`: the card's use is judged less the free space in the streamed textures' heaps
+    /// ([`texture_room`]), and the pool grows a step while that fits under the target, without
+    /// [`HEADROOM`] ([`next_room`]). The idea of upstream larpcity/larp #5691's elastic budget.
+    pub(super) fn room_on() -> bool {
+        std::env::var("LARP_STREAM_AUTO").is_ok_and(|v| v.trim().eq_ignore_ascii_case("room"))
+    }
+
+    /// The free space in the streamed textures' heaps, less one heap block the allocator keeps spare: room the
+    /// pool's next textures are placed in before any heap is made, though the card counts it as in use (from
+    /// upstream larpcity/larp #5691, `texture_heap_room`).
+    fn texture_room() -> u64 {
+        let block = crate::host::host().map_or(0, crate::texheap::block_size);
+        crate::texheap::bytes().map_or(0, |[heaps, taken]| heaps.saturating_sub(taken).saturating_sub(block))
     }
 
     /// The least the pool goes to: `LARP_STREAM_FLOOR_MB`, at most `start`; else `start`.
@@ -742,6 +757,32 @@ mod auto {
         to & !0xFFFF
     }
 
+    /// [`next`] for `LARP_STREAM_AUTO=room`: the card's use is `used` less `room` (free in the streamed textures'
+    /// heaps). Up a step while the pool is full and that use plus a step is under `target`; down by the overshoot
+    /// and a step while it is over `target`, never under `floor` nor under the pool's use rounded up to a step (a
+    /// budget under the use had the title retry tens of thousands of times a frame, #5691); else as it is.
+    pub(super) fn next_room(
+        now: u64,
+        own: u64,
+        floor: u64,
+        pool_used: u64,
+        used: u64,
+        room: u64,
+        target: u64,
+    ) -> u64 {
+        let floor = floor.min(own);
+        let card = used.saturating_sub(room);
+        let to = if card > target {
+            let least = floor.max(pool_used.div_ceil(STEP) * STEP).min(now);
+            now.saturating_sub(card - target + STEP).max(least)
+        } else if pool_used + STEP >= now && card + STEP <= target {
+            (now + STEP).min(own).max(now)
+        } else {
+            now
+        };
+        to & !0xFFFF
+    }
+
     /// The pool's use as the title counts it (read without its lock: a step may be off by a hand-out).
     fn pool_used() -> u64 {
         // SAFETY: the title's counter, eight bytes in its mapped image.
@@ -767,7 +808,9 @@ mod auto {
     }
 
     pub(super) fn start(own: u64, floor: u64, ceiling: u64, scale: bool) {
+        let room = room_on();
         tracing::info!(
+            room,
             own_mb = own >> 20,
             floor_mb = floor >> 20,
             ceiling_mb = ceiling >> 20,
@@ -782,7 +825,11 @@ mod auto {
                 if now == 0 {
                     return;
                 }
-                let candidate = next(now, ceiling, floor, pool_used(), f.used, f.target());
+                let candidate = if room {
+                    next_room(now, ceiling, floor, pool_used(), f.used, texture_room(), f.target())
+                } else {
+                    next(now, ceiling, floor, pool_used(), f.used, f.target())
+                };
                 let to = if candidate < now {
                     full_ticks = 0;
                     candidate
@@ -808,6 +855,7 @@ mod auto {
                     to_mb = to >> 20,
                     card_used_mb = f.used >> 20,
                     card_target_mb = f.target() >> 20,
+                    room_mb = if room { texture_room() >> 20 } else { 0 },
                     "streamed memory: pool budget moved with the card's memory (LARP_STREAM_AUTO)"
                 );
             }
@@ -830,6 +878,31 @@ mod auto_tests {
         assert_eq!(super::auto::next(4000 * MIB, own, floor, 4000 * MIB, 15000 * MIB, target), floor);
         // Never over the title's own.
         assert_eq!(super::auto::next(own, own, floor, own, 8000 * MIB, target), own);
+    }
+
+    #[test]
+    fn next_room_counts_the_texture_heaps_free_space() {
+        let (own, floor, target) = (6144 * MIB, 3600 * MIB, 12972 * MIB);
+        // 13167 MB in use, 500 MB of it free in the texture heaps: room for a step, where `next` saw none.
+        assert_eq!(super::auto::next(3600 * MIB, own, floor, 3600 * MIB, 13167 * MIB, target), floor);
+        assert_eq!(super::auto::next_room(3600 * MIB, own, floor, 3600 * MIB, 13167 * MIB, 500 * MIB, target), 3856 * MIB);
+        // No room once the step would pass the target.
+        assert_eq!(super::auto::next_room(3600 * MIB, own, floor, 3600 * MIB, 13167 * MIB, 300 * MIB, target), 3600 * MIB);
+        // Pool not full: stays.
+        assert_eq!(super::auto::next_room(4000 * MIB, own, floor, 3000 * MIB, 8000 * MIB, 0, target), 4000 * MIB);
+        // Never over the title's own.
+        assert_eq!(super::auto::next_room(own, own, floor, own, 8000 * MIB, 0, target), own);
+    }
+
+    #[test]
+    fn next_room_never_lowers_under_the_pools_use() {
+        let (own, floor, target) = (6144 * MIB, 3600 * MIB, 12972 * MIB);
+        // Card 1 GB over: down, but not under the 4,500 MB the pool holds (rounded up to a step: 4608).
+        assert_eq!(super::auto::next_room(5000 * MIB, own, floor, 4500 * MIB, 13972 * MIB, 0, target), 4608 * MIB);
+        // Far over with little in the pool: down to the floor.
+        assert_eq!(super::auto::next_room(5000 * MIB, own, floor, 1000 * MIB, 16000 * MIB, 0, target), floor);
+        // A pool already under its use is not raised by the shrink.
+        assert_eq!(super::auto::next_room(4000 * MIB, own, floor, 4500 * MIB, 13972 * MIB, 0, target), 4000 * MIB);
     }
 }
 
@@ -1719,7 +1792,59 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // look or a change of the pause that came while it ran, or loans taken
     // back, are not left to the next hand-out or release (review on #2203).
     t.settle();
+    drop(t);
+    after_hand_out(done);
     done
+}
+
+/// Refusals in a row on one thread past which it yields its core after each
+/// ([`after_hand_out`]); upstream #6659's threshold (from #5963).
+const REFUSAL_YIELD_AFTER: u32 = 16;
+
+/// This thread's streak of refused hand-outs after one that `done` or not, and
+/// whether to yield: a title thread that asks again at once after a refusal
+/// (tens of thousands of times a second with the pool full) gives its core to
+/// the threads that free memory, and to the ones the frame waits for, once
+/// the streak is past [`REFUSAL_YIELD_AFTER`]. A yield returns at once when
+/// nothing else is ready; nothing parks (a timed wait would be a 15.6 ms
+/// timer tick, the freezes #6659 removed).
+fn refusal_streak(streak: u32, done: bool) -> (u32, bool) {
+    if done {
+        return (0, false);
+    }
+    let streak = streak.saturating_add(1);
+    (streak, streak > REFUSAL_YIELD_AFTER)
+}
+
+/// `LARP_REFUSAL_YIELD` (default on; `0`/`off` = ask again at once, as
+/// before): [`refusal_streak`] after each hand-out of the title's. Read once.
+fn after_hand_out(done: bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static YIELDS: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static STREAK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let on = *ON.get_or_init(|| {
+        !std::env::var("LARP_REFUSAL_YIELD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    if !on {
+        return;
+    }
+    let yield_now = STREAK.with(|s| {
+        let (streak, yield_now) = refusal_streak(s.get(), done);
+        s.set(streak);
+        yield_now
+    });
+    if yield_now {
+        if YIELDS.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                "streamed memory: a title thread was refused {REFUSAL_YIELD_AFTER}+ times in a row; it now yields its \
+                 core after each further refusal (LARP_REFUSAL_YIELD=0 for none)"
+            );
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// [`alloc_map`] under the title's lock, `t`.
@@ -2252,6 +2377,20 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refusal_streak_yields_past_its_threshold_and_ends_at_a_hand_out() {
+        use super::{REFUSAL_YIELD_AFTER, refusal_streak};
+        let mut streak = 0;
+        for _ in 0..REFUSAL_YIELD_AFTER {
+            let (next, yield_now) = refusal_streak(streak, false);
+            assert!(!yield_now);
+            streak = next;
+        }
+        assert_eq!(refusal_streak(streak, false), (REFUSAL_YIELD_AFTER + 1, true));
+        assert_eq!(refusal_streak(streak + 1, true), (0, false));
+        assert_eq!(refusal_streak(u32::MAX, false), (u32::MAX, true));
+    }
+
     use super::*;
     use std::time::{Duration, Instant};
 

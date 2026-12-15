@@ -257,6 +257,9 @@ pub fn run(
     crate::hooks::range_allocator(&hash, image.base());
     // The weather season following the story chapters (LARP_WEATHER=chapters, opt-in).
     crate::weather_chapters::install_if_asked(&hash, image.base(), image.info().size_of_image as usize);
+    if crate::hooks::record_set_guard_enabled(std::env::var_os("LARP_RECORD_SET_GUARD").as_deref()) {
+        crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -302,6 +305,8 @@ pub fn run(
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
+    #[cfg(not(feature = "diagnostics"))]
+    crate::hooks::adaptive_mip_limits(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());

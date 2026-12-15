@@ -230,12 +230,23 @@ pub fn use_console_timers() {
     };
     // SAFETY: plain process settings; `keep` outlives the call.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
+        let set = |mask: u32| {
+            let state = PROCESS_POWER_THROTTLING_STATE { ControlMask: mask, ..keep };
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            ) != 0
+        };
+        // An older Windows that refuses the pair (it may not know the timer
+        // flag) still takes each on its own: the speed opt-out is not lost
+        // with it (from VODKA 0.7.4, 4d323f03).
+        if !set(keep.ControlMask) {
+            let speed = set(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+            let timer = set(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+            tracing::info!(speed, timer, "power throttling: opt-outs refused together, set one by one");
+        }
         timeBeginPeriod(1);
         if let Some(desired) = desired_100ns {
             type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;

@@ -44,6 +44,12 @@ fn main() {
     if std::env::var("PROFILE").as_deref() != Ok("debug") {
         build.define("NDEBUG", None);
     }
+    // The shim catches what its heap counts throw (`d3d12ma/shim.cpp`, heap compaction from upstream #5691):
+    // without `/EHsc` MSVC catches it but runs no destructor on the way, so a lock taken by a guard stays
+    // taken. GCC and Clang unwind by default.
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/EHsc");
+    }
     build.compile("larp_d3d12ma");
 }
 

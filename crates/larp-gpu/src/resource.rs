@@ -2685,6 +2685,26 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// The host description `d` ([`host_desc`]) of a texture in the alias pool, with the render target flag added where
+/// `rule` (flags, format, samples) takes it ([`crate::barriers::clearable`]): its zeros are then made by a clear
+/// instead of a copy (upstream #6604). Only with `LARP_ALIAS_ZEROS`; [`host_desc`] stays as it is, as it also
+/// describes textures outside the pool, and the member the pool lays out and the copy placed for it agree on it.
+fn clearable_desc_with(mut d: ResourceDesc, rule: impl Fn(u32, u32, u32) -> bool) -> ResourceDesc {
+    const TARGET: u32 = 1;
+    if rule(d.flags, d.format, d.sample_count) {
+        d.flags |= TARGET;
+    }
+    d
+}
+
+/// [`clearable_desc_with`] by the host's own rule, with `LARP_ALIAS_ZEROS` on.
+fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
+    if !crate::barriers::alias_zeros() {
+        return d;
+    }
+    clearable_desc_with(d, crate::barriers::clearable)
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -2845,7 +2865,16 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // In the pool, with `LARP_ALIAS_ZEROS`, the copy is made with the render target flag where the rule gives it
+    // ([`clearable_desc`]), as the member was laid out (upstream #6604): its zeros are then a clear, not copies.
+    // Where the pool gives it no place, the copy is made as ever, without the flag, and is given its zeros by a copy.
+    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
+    let pool_plain = if flagged {
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0), ..plain }
+    } else {
+        plain
+    };
+    let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain) } else { None };
     // Made in `state`, the castable copy too: the title's barriers of it
     // start from the layout it created the texture in (`crate::barriers`,
     // whose entries are translated by themselves), so a copy made in
@@ -2862,6 +2891,8 @@ fn host_texture(
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+            let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags | desc1.Flags, ..*desc1 };
+            let desc1 = &pool_desc1;
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
@@ -3131,6 +3162,10 @@ impl Drop for Resource {
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // Its copy back first (upstream #6889): a submission that already
+        // took the first copy owns its source; a later one must not start
+        // another copy as the host copy retires.
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
         if made
@@ -3164,7 +3199,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -3389,7 +3423,9 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
+            // (With the flag [`host_texture`] adds to the copy placed in the pool: the layout is made for that
+            // description, upstream #6604.)
+            let d = clearable_desc(host_desc(&desc));
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
@@ -5279,4 +5315,52 @@ mod copyable_footprints_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod clearable_desc_tests {
+    use super::*;
+
+    fn desc(flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 160,
+            height: 90,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 26,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    /// Where the rule takes a texture the render target flag is added and nothing else changes (upstream #6604).
+    #[test]
+    fn the_flag_is_added_only_where_the_rule_takes_the_texture() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let taken = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(taken.flags, TARGET | UNORDERED);
+        let expected = ResourceDesc { flags: TARGET | UNORDERED, ..desc(UNORDERED) };
+        assert_eq!(format!("{taken:?}"), format!("{expected:?}"));
+        let left = clearable_desc_with(desc(UNORDERED), |_, _, _| false);
+        assert_eq!(format!("{left:?}"), format!("{:?}", desc(UNORDERED)));
+        let seen = std::cell::Cell::new(None);
+        clearable_desc_with(desc(UNORDERED), |flags, format, samples| {
+            seen.set(Some((flags, format, samples)));
+            false
+        });
+        assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+}
+
+/// Whether `texture` is the host copy of the title texture the host writes at `address`. Makes none. (Upstream #6070.)
+pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    // Under the table's lock to the end: a texture leaves it before it is freed.
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&at) = targets.get(&address) else { return false };
+    resource(at as This).host.made.get().is_some_and(|(copy, _)| copy.texture == *texture)
 }
