@@ -36,13 +36,20 @@ struct FrameClock {
     clock: Option<Clock>,
     requested: Duration,
     rate: u32,
+    /// The last frame's sample for the adaptive mip limits ([`mip_limits`]).
+    mip_sample: Option<mip_limits::Sample>,
 }
 
 static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     clock: None,
     requested: SIXTIETH,
     rate: 0,
+    mip_sample: None,
 });
+
+/// `LARP_ADAPTIVE_MIP_LIMITS` (from VODKA 0.7.2).
+#[path = "frame/mip_limits.rs"]
+pub mod mip_limits;
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
@@ -317,6 +324,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        mip_limits::frame();
         crate::stall::start();
         crate::cpusample::start();
         crate::reflex::submit_begin();

@@ -49,7 +49,7 @@ const RECORD: usize = 48;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 23] = [
+const RUNTIME_ONLY: [&str; 27] = [
     // The water disturbers' order (`larp_hle::water_order`, upstream #6825): hooks on the
     // title's CPU code only; its off, on and probe runs share one warm manifest.
     "LARP_WATER_DISTURBER_ORDER",
@@ -84,6 +84,19 @@ const RUNTIME_ONLY: [&str; 23] = [
     "LARP_DESCRIPTOR_STRIPES",
     "LARP_COPY_MEMO",
     "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    // How many unused mip levels are kept (`mips` `kept_cap`): a residency
+    // ceiling. A texture is made with the same description at any ceiling,
+    // so no pipeline's description or translation follows from it
+    // (upstream #6448).
+    "LARP_KEPT_MIPS_MB",
+    // The streaming pool's budget (`pager`): how much the title may stream,
+    // not what any pipeline is made of.
+    "LARP_STREAM_AUTO",
+    "LARP_STREAM_FLOOR_MB",
+    // The recording threads' priority (`list`, upstream #6004): raising them
+    // changes when lists are recorded, never what a pipeline's description
+    // is, so an `=ab` A/B run keeps the manifest.
+    "LARP_OPT_RECORD_PRIORITY",
 ];
 /// Nor do those with these prefixes.
 /// (`LARP_FSR_RR*`: the reflection denoiser runs after the title's passes and changes no pipeline.)
@@ -681,11 +694,35 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), entry(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_OPT_RECORD_PRIORITY", "1"),
+            ("LARP_OPT_RECORD_PRIORITY", "ab"),
+            ("LARP_OPT_RECORD_PRIORITY", "0"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&entry(2)));
+        }
+    }
+
+    #[test]
+    fn changing_memory_ceilings_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), entry(2))]);
+        for (key, value) in [
+            ("LARP_KEPT_MIPS_MB", "512"),
+            ("LARP_KEPT_MIPS_MB", "0"),
+            ("LARP_STREAM_AUTO", "room"),
+            ("LARP_STREAM_FLOOR_MB", "4608"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&entry(2)));
         }
     }

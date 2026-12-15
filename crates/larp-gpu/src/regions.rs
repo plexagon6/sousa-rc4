@@ -374,6 +374,18 @@ impl OwnedIndex {
         meeting(&self.read().map, at, end).next().is_some()
     }
 
+    /// The map's read lock while no byte of `[at, at + len)` is GPU-owned: a take or release of a buffer waits for
+    /// it to be dropped, so a CPU copy made under it reads no byte the GPU owns (upstream #6706). `None` where a
+    /// byte is taken.
+    fn guard_not_taken(&self, at: usize, len: usize) -> Option<std::sync::RwLockReadGuard<'_, OwnedTable>> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).any(|r| r.2 == Owner::Taken) {
+            return None;
+        }
+        Some(owned)
+    }
+
     #[inline]
     fn touches_taken(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
@@ -886,6 +898,12 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Holds off a take or release of a buffer until the caller has read `[at, at + len)`; `None` if a byte of it is
+/// GPU-owned already ([`OwnedIndex::guard_not_taken`], upstream #6706).
+pub(crate) fn guard_not_taken(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_not_taken(at, len)
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
@@ -940,7 +958,11 @@ fn clamp_in_map(
         return None;
     }
     for align in [64usize << 10, 4usize << 10] {
-        let a_lo = (gap_lo + align - 1) & !(align - 1);
+        // A gap that starts within `align` of the top of the address space has no aligned start: that alignment
+        // is passed over (upstream #6706).
+        let Some(a_lo) = gap_lo.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+            continue;
+        };
         let a_hi = gap_hi & !(align - 1);
         if a_lo <= address && a_hi >= end && a_hi > a_lo {
             return Some((a_lo, a_hi - a_lo));
@@ -1991,11 +2013,41 @@ mod clamp_tests {
             None
         );
     }
+
+    /// A window near the top of the address space: its end saturates, no alignment fits, the whole gap is kept,
+    /// and nothing overflows (upstream #6706).
+    #[test]
+    fn clamp_near_the_top_of_the_address_space_does_not_overflow() {
+        let mut map = BTreeMap::new();
+        map.insert(0x1000, (0x2000, Owner::Taken));
+        let start = usize::MAX - 0xFFF;
+        assert_eq!(
+            clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000),
+            Some((start, usize::MAX - start))
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title places its pool at the same address again after a reset of its renderer: a new placement, though
+    /// the reservation's range is held already (`crate::poolheap` lays the pool out anew and lets the old layout's
+    /// heaps go, upstream #6070).
+    #[test]
+    fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+        // Addresses no other test has, never read or written.
+        let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
+        let (kind, flags, protect) = POOL;
+        let before = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let first = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let second = pool_placements();
+        assert!(before < first && first < second, "{before} {first} {second}");
+        assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {

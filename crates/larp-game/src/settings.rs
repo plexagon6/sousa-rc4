@@ -110,6 +110,10 @@ pub enum Target {
     /// (`larp_hle::world`): never written to the file nor applied at the
     /// start, and taken again when the same choice is picked again.
     World(World),
+    /// A composite scale of object detail distance, grass detail distance and small-object culling (upstream #6574):
+    /// `larp_hle::settings` writes the three fields from the title's values times the scale, unless a raw value of
+    /// one is set.
+    DrawScale,
 }
 
 /// What a [`Target::World`] option does with its choice (`larp_hle::world`).
@@ -171,7 +175,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
-            Target::HudScale => Some("100%"),
+            Target::HudScale | Target::DrawScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
@@ -211,7 +215,7 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
@@ -340,6 +344,13 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// [`Target::DrawScale`]'s choices (upstream #6574).
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20), c("30%", 0.30), c("40%", 0.40), c("50%", 0.50),
+    c("60%", 0.60), c("70%", 0.70), c("80%", 0.80), c("90%", 0.90),
+    c("100%", 1.00), c("110%", 1.10), c("120%", 1.20), c("130%", 1.30),
+    c("140%", 1.40), c("150%", 1.50),
+];
 
 /// The gameplay views that each have a field of view of their own (`larp_hle::fov`). Only the
 /// third-person ones have rows here: first person is `first_person_fov`'s.
@@ -574,6 +585,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
         env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales object and grass detail distances together. Below 100%, small-object culling becomes more aggressive; above 100%, object and grass detail remain visible farther away. Raw settings explicitly set below take precedence. Default leaves the title's values unchanged.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "hud_scale",

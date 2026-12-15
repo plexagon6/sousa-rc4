@@ -64,6 +64,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_COMPUTE_WAVE32",
     "LARP_DEFER_DISCARDS",
     "LARP_DXC_OPT",
+    "LARP_EXECZ_JOINS",
     "LARP_F16_NATIVE",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HOST_WAVE",

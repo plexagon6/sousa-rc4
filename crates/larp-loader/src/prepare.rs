@@ -43,8 +43,22 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let original_hash = blake3::hash(original);
+    prepare_parsed(original.to_vec(), info, original_hash)
+}
 
+/// Prepares an owned image in place, avoiding a second full-size allocation.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    prepare_parsed(original, info, original_hash)
+}
+
+fn prepare_parsed(
+    mut bytes: Vec<u8>,
+    info: ImageInfo,
+    original_hash: blake3::Hash,
+) -> Result<PreparedImage, PrepareError> {
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
         layout::optional_header_offset(&bytes).ok_or(PrepareError::Patch("no optional header"))?;
@@ -109,7 +123,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -171,4 +185,26 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod owned_tests {
+    use super::*;
+
+    /// The owned path patches the image in the allocation it was given and gives the bytes the borrowed path does
+    /// (upstream #3078), on a DLL every Windows has.
+    #[test]
+    fn prepare_owned_reuses_the_allocation_and_matches_prepare() {
+        let dir = std::env::var_os("SystemRoot").map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from);
+        let Ok(original) = std::fs::read(dir.join("System32").join("kernel32.dll")) else { return };
+        let borrowed = prepare(&original).expect("kernel32.dll prepares");
+        let input = original.clone();
+        let (ptr, capacity) = (input.as_ptr(), input.capacity());
+        let owned = prepare_owned(input).expect("kernel32.dll prepares owned");
+        assert_eq!(owned.bytes.as_ptr(), ptr, "the input allocation is reused");
+        assert_eq!(owned.bytes.capacity(), capacity, "and not grown");
+        assert_eq!(owned.bytes, borrowed.bytes);
+        assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(owned.original_hash, blake3::hash(&original));
+    }
 }

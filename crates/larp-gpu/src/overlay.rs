@@ -198,7 +198,12 @@ fn put_content(place: Place, panel: Content) {
                 clear_middle_layout();
             }
             let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+            let ahead = place != Place::Middle && matches!(panel, Content::Panel(_));
             *held = Some((number, panel));
+            drop(held);
+            if ahead {
+                copy::wake_ahead();
+            }
         }
     }
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -658,14 +663,13 @@ fn half(v: f32) -> u16 {
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
+    // Each input channel is a byte. Convert its 256 possible values only once.
+    static LINEAR: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        })
+    });
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -688,7 +692,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let linear = &*LINEAR;
+                        let v = [linear[r as usize], linear[g as usize], linear[b as usize], half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
@@ -1023,7 +1028,194 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use std::sync::{Condvar, OnceLock};
+
+    use super::{Content, Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+
+    /// What a place's picture is drawn for: the output's width, height,
+    /// format and squeeze.
+    type Output = (u32, u32, i32, (u32, u32));
+
+    /// A corner or top panel drawn ahead on the overlay's own thread
+    /// ([`ahead_thread`]) for the output its place's last present had: the
+    /// texels as the present's copy wants them (rows `pitch` bytes apart), so
+    /// that a present only copies them into an upload buffer. The panel is
+    /// rastered, squeezed and encoded there, not on the thread that submits
+    /// the frames: 1.0-3.8 ms a redraw of the full F9 panel at a 4K output's
+    /// corner scales (`bench_f9_redraw`), which the present thread paid at
+    /// every refresh.
+    struct Ahead {
+        number: u64,
+        output: Output,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        inset: u32,
+    }
+
+    /// Per place: the output its last present had (with its texel), and the
+    /// panel drawn ahead for it.
+    static TARGET: [Mutex<Option<(Output, Texel)>>; 3] = [const { Mutex::new(None) }; 3];
+    static AHEAD: [Mutex<Option<Ahead>>; 3] = [const { Mutex::new(None) }; 3];
+    static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+    /// Wakes the overlay's thread (started at the first call): a corner or top
+    /// panel changed, or the output it is drawn for did.
+    pub(super) fn wake_ahead() {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        let started = *STARTED.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("larp-overlay".into())
+                .spawn(ahead_thread)
+                .map_err(|e| tracing::warn!("overlay: no thread of its own, panels are drawn at the present: {e}"))
+                .is_ok()
+        });
+        if started {
+            *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            WAKE.1.notify_one();
+        }
+    }
+
+    fn ahead_thread() {
+        loop {
+            {
+                let mut woken = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*woken {
+                    woken = WAKE.1.wait(woken).unwrap_or_else(|e| e.into_inner());
+                }
+                *woken = false;
+            }
+            for place in [Place::Corner, Place::Top] {
+                draw_ahead(place);
+            }
+        }
+    }
+
+    /// Draws `place`'s panel for its target output if the one drawn ahead is
+    /// not that panel for that output.
+    fn draw_ahead(place: Place) {
+        let Some((output, texel)) = *TARGET[place as usize].lock().unwrap_or_else(|e| e.into_inner()) else { return };
+        let (number, panel) = {
+            let held = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+            match held.as_ref() {
+                Some((number, Content::Panel(panel))) => (*number, panel.clone()),
+                _ => return,
+            }
+        };
+        if AHEAD[place as usize]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|a| a.number == number && a.output == output)
+        {
+            return;
+        }
+        let (width, height, _, sq) = output;
+        let look = Look::corner(corner_scale(height));
+        let (w, h) = size(&panel, &look);
+        if look.px(w + 2 * CORNER_INSET) > width || look.px(h + 2 * CORNER_INSET) > height {
+            return;
+        }
+        let picture = squeeze(raster(&panel, look), sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let pitch = (picture.width as usize * texel.bytes()).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
+        let mut bytes = vec![0u8; pitch * picture.height as usize];
+        // SAFETY: `bytes` holds `pitch` bytes for each of the picture's rows.
+        unsafe { encode(&picture, texel, bytes.as_mut_ptr(), pitch) };
+        *AHEAD[place as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(Ahead {
+            number,
+            output,
+            bytes,
+            width: picture.width,
+            height: picture.height,
+            pitch: pitch as u32,
+            inset: look.px(CORNER_INSET),
+        });
+    }
+
+    /// For a corner or top place showing a panel: the newest picture drawn
+    /// ahead for `output` if it is newer than the one drawn (`drawn`), put in
+    /// an upload buffer. Never draws: a panel not drawn yet keeps the one
+    /// before on screen until the overlay's thread has it (a frame or two).
+    /// None when there is nothing newer.
+    fn take_ahead(
+        host: &crate::host::Host,
+        place: Place,
+        output: Output,
+        texel: Texel,
+        drawn: u64,
+    ) -> Option<(u64, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)> {
+        {
+            let mut target = TARGET[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+            if target.as_ref().is_none_or(|(o, _)| *o != output) {
+                *target = Some((output, texel));
+                drop(target);
+                wake_ahead();
+            }
+        }
+        let ahead = AHEAD[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let a = ahead.as_ref().filter(|a| a.output == output && a.number > drawn)?;
+        let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, a.bytes.len() as u64)?;
+        // SAFETY: the new buffer, mapped, holds the bytes; nothing reads it yet.
+        unsafe { std::ptr::copy_nonoverlapping(a.bytes.as_ptr(), data, a.bytes.len()) };
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT(output.2),
+                Width: a.width,
+                Height: a.height,
+                Depth: 1,
+                RowPitch: a.pitch,
+            },
+        };
+        Some((a.number, resource, footprint, a.inset))
+    }
+
+    #[cfg(test)]
+    mod ahead_tests {
+        use super::super::{Band, Panel, Row, Span, Tone, put};
+        use super::*;
+
+        #[test]
+        fn a_corner_panel_is_drawn_ahead_once_per_panel_and_output() {
+            let panel = |text: &str| Panel {
+                columns: 20,
+                rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: text.into(), tone: Tone::Text }] }],
+            };
+            let output: Output = (3840, 2160, DXGI_FORMAT_R10G10B10A2_UNORM.0, (4096, 4096));
+            *TARGET[Place::Corner as usize].lock().unwrap() = Some((output, Texel::Rgb10a2));
+            put(Place::Corner, panel("first"));
+            draw_ahead(Place::Corner);
+            let first = {
+                let a = AHEAD[Place::Corner as usize].lock().unwrap();
+                let a = a.as_ref().expect("drawn ahead");
+                assert_eq!(a.output, output);
+                assert_eq!(a.bytes.len(), a.pitch as usize * a.height as usize);
+                assert_eq!(a.pitch as usize % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize, 0);
+                assert!(a.width > 0 && a.height > 0);
+                a.number
+            };
+            // The same panel again: no new number, nothing drawn anew.
+            put(Place::Corner, panel("first"));
+            draw_ahead(Place::Corner);
+            assert_eq!(AHEAD[Place::Corner as usize].lock().unwrap().as_ref().unwrap().number, first);
+            // A changed panel: drawn anew under its new number.
+            put(Place::Corner, panel("second"));
+            draw_ahead(Place::Corner);
+            assert!(AHEAD[Place::Corner as usize].lock().unwrap().as_ref().unwrap().number > first);
+            super::super::hide_corner();
+        }
+    }
+
+    /// Whether `place` shows a panel of text (drawn ahead) rather than a
+    /// painted picture.
+    fn shows_panel(place: Place) -> bool {
+        place != Place::Middle
+            && matches!(
+                SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
+                Some((_, Content::Panel(_)))
+            )
+    }
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1174,6 +1366,32 @@ mod copy {
             *drawn = None;
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        if shows_panel(place) {
+            if let Some((number, resource, footprint, inset)) = take_ahead(host, place, output, texel, d.number) {
+                d.buffer = Some((resource, footprint));
+                d.number = number;
+                d.inset = inset;
+                d.blend = false;
+            }
+        } else {
+            draw_here(host, format, texel, width, height, place, sq, d)?;
+        }
+        finish_prepare(place, width, height, d)
+    }
+
+    /// The panel at `place` drawn on the present's thread (the menu's in the
+    /// middle, and painted pictures), as before.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_here(
+        host: &crate::host::Host,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        width: u32,
+        height: u32,
+        place: Place,
+        sq: (u32, u32),
+        d: &mut Drawn,
+    ) -> Option<()> {
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1244,6 +1462,11 @@ mod copy {
                 d.inset = inset;
             }
         }
+        Some(())
+    }
+
+    /// The prepared copy of `place`'s drawn panel, if it fits the output.
+    fn finish_prepare(place: Place, width: u32, height: u32, d: &mut Drawn) -> Option<Prepared> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         let fits = if d.blend {
@@ -1282,6 +1505,99 @@ mod tests {
 
     fn columns(row: &Row) -> Vec<u16> {
         row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn float_overlay_preserves_every_channel_value_and_row_padding() {
+        // The original per-channel transfer, evaluated directly for each sample.
+        let reference = |v: u8| {
+            let c = f32::from(v) / 255.0;
+            super::half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        };
+        let picture = super::Picture {
+            width: 128,
+            height: 2,
+            pixels: (0..=255u8).map(|v| [v, !v, v.rotate_left(3)]).collect(),
+            rgba: None,
+        };
+        let pitch = 128 * 8 + 7;
+        let mut actual = vec![0xa5; 1 + pitch * 2];
+        let mut expected = actual.clone();
+        for (i, &[r, g, b]) in picture.pixels.iter().enumerate() {
+            let at = 1 + (i / 128) * pitch + (i % 128) * 8;
+            for (k, word) in [reference(r), reference(g), reference(b), 0x3c00].into_iter().enumerate() {
+                expected[at + k * 2..at + k * 2 + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // SAFETY: the deliberately unaligned destination has two full pitches of writable space.
+        unsafe { super::encode(&picture, super::Texel::Rgba16f, actual.as_mut_ptr().add(1), pitch) };
+        assert_eq!(actual, expected);
+    }
+
+    /// What the F9 panel's present-thread redraw costs (raster, squeeze, encode) at the corner
+    /// scales a 4K output gives. `cargo test --release -p larp-gpu --lib bench_f9_redraw -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_f9_redraw() {
+        use super::{Band, Look, Panel, Row, Span, Tone};
+        use std::hint::black_box;
+        let mut rows = vec![Row { band: Band::Title, spans: vec![Span { column: 0, text: "PERFORMANCE".into(), tone: Tone::Text }] }];
+        rows.push(Row { band: Band::Head, spans: vec![Span { column: 0, text: "33.4".into(), tone: Tone::Value }] });
+        rows.push(Row { band: Band::Bars((0..96).map(|i| ((i * 37 % 255) as u8, Tone::Value)).collect()), spans: vec![] });
+        for i in 0..34 {
+            let band = if i % 9 == 8 { Band::Rule } else { Band::Plain };
+            rows.push(Row {
+                band,
+                spans: vec![
+                    Span { column: 0, text: format!("Row label {i}"), tone: Tone::Text },
+                    Span { column: 22, text: format!("{:.1} / {:.1} GB", i as f32 * 0.37, 16.0), tone: Tone::Value },
+                ],
+            });
+        }
+        let panel = Panel { columns: 40, rows }.fit(40);
+        for scale in [1.0f32, 1.125, 1.5, 2.0] {
+            let look = Look::corner(scale);
+            let picture = super::raster(&panel, look);
+            let (w, h) = (picture.width, picture.height);
+            let pitch = (w as usize * 4).next_multiple_of(256);
+            let mut out = vec![0u8; pitch * h as usize];
+            let n = 32;
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                let p = super::raster(black_box(&panel), Look::corner(scale));
+                let p = super::squeeze(p, 1.0, 1.0);
+                // SAFETY: `out` holds every row at `pitch` bytes.
+                unsafe { super::encode(&p, super::Texel::Rgb10a2, out.as_mut_ptr(), pitch) };
+                black_box(&out);
+            }
+            println!("F9 full panel {w} x {h} at scale {scale}: {:?} per redraw (raster+squeeze+encode)", start.elapsed() / n);
+        }
+    }
+
+    /// `cargo test --release -p larp-gpu --lib bench_overlay_fp16 -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_overlay_fp16() {
+        use std::hint::black_box;
+        let picture = super::Picture {
+            width: 288,
+            height: 192,
+            pixels: (0..288 * 192).map(|i| [i as u8, (i / 5) as u8, (i / 29) as u8]).collect(),
+            rgba: None,
+        };
+        let pitch = picture.width as usize * super::Texel::Rgba16f.bytes();
+        let mut output = vec![0; pitch * picture.height as usize];
+        let mut encode = || {
+            // SAFETY: output holds every row at eight bytes per pixel.
+            unsafe { super::encode(black_box(&picture), super::Texel::Rgba16f, output.as_mut_ptr(), pitch) };
+            black_box(&output);
+        };
+        encode();
+        let start = std::time::Instant::now();
+        for _ in 0..64 {
+            encode();
+        }
+        println!("288 x 192 FP16 overlay in {:?} per encode", start.elapsed() / 64);
     }
 
     #[test]

@@ -2064,7 +2064,22 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+impl Drop for Mine {
+    /// A thread that made views exited (its last reference, or the sweep's,
+    /// let go): the slots it took and never used go back to the heap's free
+    /// list at once, and its set ends with it (upstream #6885). Before, the
+    /// registry held every thread's own for the run.
+    fn drop(&mut self) {
+        if !self.slots.is_empty()
+            && let Some(heap) = heap()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+    }
+}
+
+/// Every thread's own, weakly: an exited thread's goes at the next sweep.
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -2077,7 +2092,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2431,7 +2446,20 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // The registry is let go before a mine is locked or its last strong
+    // reference dropped here: a thread can exit while the sweep holds it.
+    let mines: Vec<Arc<Mutex<Mine>>> = {
+        let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(registry.len());
+        registry.retain(|entry| match entry.upgrade() {
+            Some(mine) => {
+                live.push(mine);
+                true
+            }
+            None => false,
+        });
+        live
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {

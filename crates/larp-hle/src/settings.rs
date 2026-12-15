@@ -321,7 +321,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -486,7 +486,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -535,7 +535,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
+        Target::HudPlacement | Target::HudScale | Target::DrawScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
@@ -1466,7 +1466,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrPeakNits
             | Target::Fov(_)
             | Target::WeatherFix
-            | Target::Language => None,
+            | Target::Language
+            | Target::DrawScale => None,
         }
     }
 }
@@ -1526,7 +1527,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrPeakNits
             | Target::Fov(_)
             | Target::WeatherFix
-            | Target::Language => {}
+            | Target::Language
+            | Target::DrawScale => {}
         }
     }
 }
@@ -1538,16 +1540,75 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
+/// The option the world LOD hold follows (`lod_want`): the object detail distance (`lod_scale` is only its old name in
+/// the file).
+const LOD_KEY: &str = "object_detail_distance";
+
+/// Whether option `key` is one the draw distance scale writes (upstream #6574).
+fn is_draw_scale_controlled(key: &str) -> bool {
+    key == LOD_KEY || key == "grass_lod" || key == "small_cull_threshold"
+}
+
+/// The draw distance scale set, if one is.
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written)
+}
+
+/// Field `key`'s value at draw distance scale `scale` from the title's `base`: object and grass detail distances times
+/// the scale (bounded), small-object culling more aggressive below 100%.
+fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
+    if !base.is_finite() || !scale.is_finite() || scale <= 0.0 || scale == 1.0 {
+        return base;
+    }
+    match key {
+        LOD_KEY if base > 0.0 => (base * scale).clamp(0.15, 4.0),
+        "grass_lod" if base > 0.0 => (base * scale).clamp(0.10, 4.0),
+        "small_cull_threshold" if scale < 1.0 => {
+            if base > 0.0 {
+                (base / scale).min(4.0)
+            } else {
+                ((1.0 - scale) * 2.5).clamp(0.0, 4.0)
+            }
+        }
+        _ => base,
+    }
+}
+
+/// The LOD hold's value: the object detail distance set, else the title's at the draw distance scale set.
+fn lod_want_value(opts: &[Opt]) -> Option<f64> {
+    let lod = opts.iter().find(|o| o.def.key == LOD_KEY)?;
+    if let Some(value) = lod.written() {
+        return Some(value);
+    }
+    let scale = draw_scale_value(opts)?;
+    lod.title.map(|base| scaled_draw_value(LOD_KEY, base, scale))
+}
+
+/// Writes the fields the draw distance scale controls into `block` from the title's values at `scale` (`None`: the
+/// title's own), each unless a raw value of it is set.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else { continue };
+        let value = scale.map_or(base, |s| scaled_draw_value(o.def.key, base, s));
+        // SAFETY: the caller's block.
+        unsafe { put(block, o.def.target, value) };
+    }
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let draw_scale = draw_scale_value(&s.opts);
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
-            lod_want(o.written());
-        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1559,7 +1620,12 @@ pub unsafe fn applying(block: *mut u8) {
             larp_gpu::frame::setting_rate(effective.unwrap_or(was) as u32);
         }
         match effective {
-            None => o.title = Some(was),
+            // (A field the draw distance scale wrote holds its scaled value: the title's stays the one read first.)
+            None => {
+                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                    o.title = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1582,6 +1648,14 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    if let Some(scale) = draw_scale {
+        // SAFETY: the caller's block is writable and BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
+        }
+    }
+    lod_want(lod_want_value(&s.opts));
     let cap = s.opts.iter().find(|o| o.def.key == "frame_rate");
     if let (Some(o), Some(at)) = (cap, FRAME_INTERVAL.get()) {
         // SAFETY: the caller's block; the table's places in the running title.
@@ -1665,19 +1739,33 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
-        if o.def.target.in_block()
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!("draw_scale={}", pick.map_or("default", |i| o.def.choices[i].text)));
+        } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            // A raw field the scale controls set back to default: the scale writes it again.
+            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                recalc_draw_scale = true;
+            }
         }
     }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
+    }
+    lod_want(lod_want_value(&s.opts));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -2007,5 +2095,32 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod draw_scale_tests {
+    use super::{LOD_KEY, scaled_draw_value};
+
+    /// The draw distance scale (upstream #6574): detail distances times the scale, bounded; culling more aggressive
+    /// below 100% only; 100% and bad scales leave the title's values.
+    #[test]
+    fn the_scale_moves_detail_distances_and_culling() {
+        assert_eq!(scaled_draw_value(LOD_KEY, 1.0, 1.0), 1.0);
+        assert!((scaled_draw_value(LOD_KEY, 1.0, 1.5) - 1.5).abs() < 1e-9);
+        assert!((scaled_draw_value(LOD_KEY, 1.0, 0.2) - 0.2).abs() < 1e-9);
+        assert_eq!(scaled_draw_value(LOD_KEY, 4.0, 1.5), 4.0);
+        assert_eq!(scaled_draw_value(LOD_KEY, 0.5, 0.2), 0.15);
+        assert!((scaled_draw_value("grass_lod", 1.0, 0.5) - 0.5).abs() < 1e-9);
+        assert!((scaled_draw_value("grass_lod", 1.0, 0.05) - 0.10).abs() < 1e-9, "bounded below");
+        // Culling: none at the title's 0 becomes some below 100%, a set size grows, above 100% unchanged.
+        assert!((scaled_draw_value("small_cull_threshold", 0.0, 0.6) - 1.0).abs() < 1e-9);
+        assert!((scaled_draw_value("small_cull_threshold", 1.0, 0.5) - 2.0).abs() < 1e-9);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 1.0, 1.5), 1.0);
+        assert_eq!(scaled_draw_value("small_cull_threshold", 3.0, 0.2), 4.0);
+        // Bad input leaves the title's value.
+        assert_eq!(scaled_draw_value(LOD_KEY, 1.0, 0.0), 1.0);
+        assert_eq!(scaled_draw_value(LOD_KEY, f64::NAN, 0.5).is_nan(), true);
+        assert_eq!(scaled_draw_value("other", 1.0, 0.5), 1.0);
     }
 }

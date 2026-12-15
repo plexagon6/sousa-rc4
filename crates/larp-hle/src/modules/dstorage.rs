@@ -706,6 +706,11 @@ struct Lanes {
     /// Blocked in a full queue's wait or in [`close_lane`] right now. Zero
     /// means there is none to wake, so a finished request skips the notify.
     finished_waiters: usize,
+    /// Burst workers (from VODKA 0.7.3; [`burst_workers_for`]): the primary workers started, how many of them run
+    /// a read now, and the queued reads past which a burst worker takes one (`None`: no burst worker started).
+    primary_workers: usize,
+    busy_primaries: usize,
+    burst_threshold: Option<usize>,
 }
 
 /// A queue's commands enqueued and not yet submitted by the title, and the
@@ -817,7 +822,8 @@ fn take_commands(shared: &Unsubmitted) -> Vec<Command> {
 fn wake_workers(scheduler: &Scheduler, reads: usize) {
     match reads {
         0 => {}
-        1 => scheduler.work.notify_one(),
+        // With burst workers one woken could be a burst worker that declines: all are woken then.
+        1 if !BURST_STARTED.load(std::sync::atomic::Ordering::Relaxed) => scheduler.work.notify_one(),
         _ => scheduler.work.notify_all(),
     }
 }
@@ -856,6 +862,8 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// Run by a burst worker ([`Lanes::start_for`]).
+    burst: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -883,6 +891,31 @@ fn shared_workers(processors: usize) -> usize {
 /// (as many as asked); unset, or anything else: the baseline, one per
 /// processor capped by installed RAM ([`dstorage_workers_for`]). Read once,
 /// when the scheduler first starts.
+/// Whether any burst worker started ([`wake_workers`]).
+static BURST_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Burst workers on a CPU of 12 logical processors or fewer with `LARP_DSTORAGE_WORKERS` unset (from VODKA 0.7.3):
+/// the primary workers capped at 2 (a burst of ordinary reads otherwise takes every processor beside the title's
+/// recording), and up to 2 overflow workers at below normal priority that sleep through light streaming and take
+/// reads only in a burst (cold driving) or while a High/Realtime lane waits behind busy primaries. `(primary,
+/// burst)` from the unset baseline; elsewhere `(baseline, 0)`.
+fn burst_workers_for(baseline: usize, all: usize) -> (usize, usize) {
+    if all > 12 {
+        return (baseline, 0);
+    }
+    let primary = baseline.min(2);
+    (primary, baseline.saturating_sub(primary).min(2))
+}
+
+#[cfg(test)]
+#[test]
+fn burst_workers_only_on_small_cpus_and_never_more_than_two() {
+    assert_eq!(burst_workers_for(12, 12), (2, 2));
+    assert_eq!(burst_workers_for(3, 6), (2, 1));
+    assert_eq!(burst_workers_for(1, 4), (1, 0));
+    assert_eq!(burst_workers_for(12, 16), (12, 0));
+}
+
 fn workers() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     *WORKERS.get_or_init(|| {
@@ -1025,6 +1058,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; PRIORITY_CLASSES],
                     pending: 0,
                     finished_waiters: 0,
+                    primary_workers: 0,
+                    busy_primaries: 0,
+                    burst_threshold: None,
                 }),
                 destinations,
                 work: Condvar::new(),
@@ -1033,7 +1069,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = workers();
+        let asked = std::env::var_os("LARP_DSTORAGE_WORKERS").is_some() || std::env::var_os("DARNER_DSTORAGE_WORKERS").is_some();
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let (workers, burst) = if asked { (workers(), 0) } else { burst_workers_for(workers(), all) };
         let priority = priority();
         let started = (0..workers)
             .filter(|i| {
@@ -1052,11 +1090,29 @@ fn scheduler() -> Option<&'static Scheduler> {
                         }
                         #[cfg(not(windows))]
                         let _ = priority;
-                        work(scheduler)
+                        work(scheduler, false)
                     })
                     .is_ok()
             })
             .count();
+        let burst_started = if started == 0 {
+            0
+        } else {
+            (0..burst)
+                .filter(|i| {
+                    std::thread::Builder::new().name(format!("dstorage burst {i}")).spawn(move || work(scheduler, true)).is_ok()
+                })
+                .count()
+        };
+        {
+            let mut lanes = scheduler.lock();
+            lanes.primary_workers = started;
+            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+        }
+        if burst_started > 0 {
+            BURST_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(primary = started, burst = burst_started, "dstorage: burst workers on a small CPU (VODKA 0.7.3)");
+        }
         tracing::debug!(workers = started, priority, "dstorage: workers started");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -1106,11 +1162,11 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, burst: bool) {
     // merge: upstream (#1549) runs the workers below normal; the fork's
     // `LARP_DSTORAGE_PRIORITY`, when set, has already set the priority it names.
     #[cfg(windows)]
-    if std::env::var_os("LARP_DSTORAGE_PRIORITY").is_none() {
+    if burst || std::env::var_os("LARP_DSTORAGE_PRIORITY").is_none() {
         // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
         unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(
@@ -1121,7 +1177,7 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -1256,6 +1312,38 @@ impl Lanes {
             into,
             staging,
             queued,
+            burst: false,
+        })
+    }
+
+    /// [`Lanes::start`] for a primary worker (`burst` false), or for a burst worker, which takes a read only while
+    /// [`Lanes::burst_needed`]; declining for low load marks nothing starved (from VODKA 0.7.3).
+    fn start_for(&mut self, burst: bool, work: &Condvar) -> Option<Job> {
+        if burst && !self.burst_needed() {
+            return None;
+        }
+        let mut job = self.start()?;
+        job.burst = burst;
+        if !burst {
+            self.busy_primaries += 1;
+            // A burst worker can wake at a submit, see an idle primary and sleep again: taking the last primary
+            // changes that.
+            if self.busy_primaries == self.primary_workers && self.burst_needed() {
+                work.notify_all();
+            }
+        }
+        Some(job)
+    }
+
+    /// Whether a burst worker should take a read: as many reads queued as the threshold, or a High or Realtime
+    /// lane waiting while every primary is busy.
+    fn burst_needed(&self) -> bool {
+        let Some(threshold) = self.burst_threshold else { return false };
+        let busy = self.busy_primaries >= self.primary_workers;
+        let mut waiting = 0;
+        self.lanes.values().any(|lane| {
+            waiting += lane.reads.len();
+            waiting >= threshold || (busy && lane.class >= 2 && !lane.reads.is_empty())
         })
     }
 
@@ -1264,6 +1352,9 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        if !job.burst {
+            self.busy_primaries = self.busy_primaries.saturating_sub(1);
+        }
         self.staged -= job.staging;
         // The read is done: it counts as waiting or running no more.
         self.pending = self.pending.saturating_sub(1);
@@ -2842,6 +2933,9 @@ mod queue_tests {
             lane_now: [0; PRIORITY_CLASSES],
             pending: 0,
             finished_waiters: 0,
+            primary_workers: 0,
+            busy_primaries: 0,
+            burst_threshold: None,
         }
     }
 
